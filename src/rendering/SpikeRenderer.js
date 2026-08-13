@@ -5,7 +5,7 @@ import * as THREE from 'three';
  *
  * Responsibilities:
  *   - Build the hex-grid geometry and material once.
- *   - Every frame: for each spike read springField.getHeight(i) → scale Y.
+ *   - Every frame: for each spike read sampler.sample(position) → scale Y.
  *
  * Zero simulation logic.
  * Zero audio logic.
@@ -28,12 +28,50 @@ export default class SpikeRenderer extends THREE.InstancedMesh {
         // Hex grid cell area = (√3/2) * d²  →  d = sqrt(2A/(√3*N))
         const d = Math.sqrt((2 * area) / (Math.sqrt(3) * positions.length));
 
-        const spikeRadius = d * 0.45;
+        // Increase base radius to create overlap and clustering.
+        // A radius > d ensures adjacent spikes merge bases.
+        const spikeRadius = d * 1.25;
         const spikeHeight = 0.1; // base unit height — scaled by spring each frame
 
-        const geometry = new THREE.CylinderGeometry(spikeRadius, spikeRadius, spikeHeight, 8);
+        // Use a Cone-like base with a slightly rounded/blunt tip for a "mountain" look
+        const tipRadius = spikeRadius * 0.12; // not perfectly pointy
+        const radialSegments = 16;
+        const heightSegments = 12;
+        const geometry = new THREE.CylinderGeometry(
+            tipRadius, 
+            spikeRadius, 
+            spikeHeight, 
+            radialSegments, 
+            heightSegments,
+            false // not open ended
+        );
         // Translate origin to base so Y scale grows upward
         geometry.translate(0, spikeHeight / 2, 0);
+
+        // Deform into a mountain shape instead of a sharp trumpet
+        const posAttribute = geometry.attributes.position;
+        for (let i = 0; i < posAttribute.count; i++) {
+            const y = posAttribute.getY(i);
+            const ny = y / spikeHeight; // normalized height: 0 (base) to 1 (tip)
+            
+            if (ny > 0.0 && ny < 1.0) {
+                // CylinderGeometry provides a linear cone profile.
+                // We want a mountain-like profile: a flared base that smooths into a peak.
+                // An ease-in-out or cosine curve works well for natural mountains.
+                const currentRadius = spikeRadius - ny * (spikeRadius - tipRadius);
+                const targetRadius = tipRadius + (spikeRadius - tipRadius) * (0.5 + 0.5 * Math.cos(ny * Math.PI));
+                
+                const factor = targetRadius / currentRadius;
+                
+                const x = posAttribute.getX(i);
+                const z = posAttribute.getZ(i);
+                
+                posAttribute.setX(i, x * factor);
+                posAttribute.setZ(i, z * factor);
+            }
+        }
+        // Recompute normals for the new curved surface so lighting is accurate
+        geometry.computeVertexNormals();
 
         // ── 3. Material — premium black chrome ────────────────────────────────
         const material = new THREE.MeshPhysicalMaterial({
@@ -66,20 +104,27 @@ export default class SpikeRenderer extends THREE.InstancedMesh {
     }
 
     /**
-     * Rebuild instance matrices from SpringField heights.
+     * Rebuild instance matrices from SurfaceSampler heights.
      * Called every frame by the Engine.
      *
-     * @param {import('../simulation/SpringField.js').default} springField
+     * @param {import('../simulation/sampling/SurfaceSampler.js').default} sampler
      */
-    render(springField) {
+    render(sampler) {
         const dummy     = this._dummy;
         const positions = this._positions;
         const count     = positions.length;
 
         for (let i = 0; i < count; i++) {
-            const h = springField.getHeight(i);
-            dummy.position.copy(positions[i]);
-            dummy.scale.set(1, h, 1);
+            const pos  = positions[i];
+            const data = sampler.sample(pos);
+
+            // Visualization Mode: Raw Pressure
+            // The user requested to disable the rendering tricks (log curve, clamping)
+            // to directly visualize the physical output of the wave equation.
+            const scaledHeight = Math.max(0.01, data.height);
+
+            dummy.position.copy(pos);
+            dummy.scale.set(1, scaledHeight, 1);
             dummy.updateMatrix();
             this.setMatrixAt(i, dummy.matrix);
         }
