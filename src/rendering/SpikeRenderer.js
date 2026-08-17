@@ -122,6 +122,11 @@ export default class SpikeRenderer extends THREE.InstancedMesh {
         const positions = this._positions;
         const count     = positions.length;
 
+        // VISIBILITY_THRESHOLD: instances with scaledHeight below this are set to
+        // zero scale (invisible). This is the ONLY culling mechanism. It does not
+        // change simulation state. Raise to cull more; lower to show more.
+        const VISIBILITY_THRESHOLD = 0.005;
+
         for (let i = 0; i < count; i++) {
             const pos  = positions[i];
             const data = sampler.sample(pos);
@@ -130,20 +135,31 @@ export default class SpikeRenderer extends THREE.InstancedMesh {
             // Formula: visual = raw / (1 + raw * k)
             // k = 0.06 → asymptote ≈ 16.7 scale units.
             // spikeHeight base = 0.18, so max visual height ≈ 3.0 world units.
-            // This gives dramatic ferrofluid spikes while still preventing infinite growth.
             // For small pressures (<0.5) the formula is nearly linear — stays reactive.
             const k = 0.06;
             const rawHeight = Math.max(0, data.height);
-            const scaledHeight = Math.max(0.01, rawHeight / (1.0 + rawHeight * k));
+
+            // PHASE A: No artificial minimum floor.
+            // rawHeight = 0 → scaledHeight = 0 → instance is invisible.
+            // Previously: Math.max(0.01, ...) forced all 2000 instances permanently visible.
+            const scaledHeight = rawHeight / (1.0 + rawHeight * k);
 
             dummy.position.copy(pos);
-            dummy.scale.set(1, scaledHeight, 1);
+
+            if (scaledHeight < VISIBILITY_THRESHOLD) {
+                // Truly invisible: zero Y scale. No depth write, no visible artifact.
+                dummy.scale.set(1, 0, 1);
+            } else {
+                dummy.scale.set(1, scaledHeight, 1);
+            }
+
             dummy.updateMatrix();
             this.setMatrixAt(i, dummy.matrix);
         }
 
         this.instanceMatrix.needsUpdate = true;
     }
+
 
     /** Public accessor for the hex grid positions (used by SpringField constructor). */
     get positions() {
