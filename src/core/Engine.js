@@ -106,6 +106,10 @@ export default class Engine {
             this.formationSolver
         );
 
+        // Phase B: give BehaviourEngine a read-only reference for 'F' key diagnostics
+        this.behaviourEngine.setFormationSolver(this.formationSolver);
+
+
         // ── Timer ────────────────────────────────────────────────────────────
         this._lastTime = performance.now();
         this._getDelta = () => {

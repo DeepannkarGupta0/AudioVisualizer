@@ -29,6 +29,9 @@ export default class BehaviourEngine {
         this.bassTimer  = 0;
         this.bassEnergy = 0;
 
+        // ── Phase B: optional formation debug reference (set via setFormationSolver) ──
+        this._formationSolver = null;
+
         // ── Debug keyboard controls ──────────────────────────────────────────
         this._boundKeyDown = this._onKeyDown.bind(this);
         window.addEventListener('keydown', this._boundKeyDown);
@@ -38,7 +41,8 @@ export default class BehaviourEngine {
             '  [B] — Bass hit\n' +
             '  [M] — Mid burst\n' +
             '  [T] — Treble scatter\n' +
-            '  [S] — Silence (ambient)'
+            '  [S] — Silence (ambient)\n' +
+            '  [F] — Toggle FormationSolver diagnostic log'
         );
     }
 
@@ -211,12 +215,29 @@ export default class BehaviourEngine {
     //  Debug keyboard handler
     // ─────────────────────────────────────────────────────────────────────────
 
+    /**
+     * Inject a FormationSolver reference so the 'F' debug key works.
+     * Called by Engine after both BehaviourEngine and FormationSolver are constructed.
+     * @param {import('../formation/FormationSolver.js').default} formationSolver
+     */
+    setFormationSolver(formationSolver) {
+        this._formationSolver = formationSolver;
+    }
+
     _onKeyDown(e) {
         switch (e.key.toLowerCase()) {
-            case 'b': this.triggerBass(0.8 + Math.random() * 0.6);   break;
-            case 'm': this.triggerMid(0.6 + Math.random() * 0.6);    break;
-            case 't': this.triggerTreble(0.5 + Math.random() * 0.7); break;
+            case 'b': this.triggerBass(0.8 + Math.random() * 0.6);      break;
+            case 'm': this.triggerMid(0.6 + Math.random() * 0.6);       break;
+            case 't': this.triggerTreble(0.5 + Math.random() * 0.7);    break;
             case 's': this.triggerSilence(0.12 + Math.random() * 0.06); break;
+            // Phase B: toggle FormationSolver diagnostic output
+            case 'f':
+                if (this._formationSolver) {
+                    this._formationSolver.toggleDebug();
+                } else {
+                    console.warn('[BehaviourEngine] No FormationSolver attached — call setFormationSolver() first.');
+                }
+                break;
         }
     }
 

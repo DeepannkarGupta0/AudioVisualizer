@@ -35,14 +35,16 @@ export default class SurfaceSampler {
         const e = this.eps;
 
         // 1. Height & Energy
-        // Base fluid height (scaled down to reduce the "mountain" effect) + distinct spike formations
+        // Base fluid height (removed to prevent "mountain" effect) + distinct spike formations
         const basePressure = this.pressureSolver.sample(x, z) * 0.3;
         const spikeHeight = this.formationSolver ? this.formationSolver.sample(x, z).height : 0;
         
         // Add clean surface ripples directly to geometry, bypassing the slow physics solver
         const rippleHeight = this.rippleEngine ? this.rippleEngine.sample(x, z) * 1.5 : 0;
         
-        const height = basePressure + spikeHeight + rippleHeight;
+        // Phase D: basePressure is excluded from rendering height. 
+        // We only render local formations and ripples on a flat base.
+        const height = spikeHeight + rippleHeight;
         
         // Wait, RippleEngine was cached in PressureSolver in previous step.
         // Let's keep the energy sample simple.
