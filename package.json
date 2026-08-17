@@ -12,6 +12,7 @@
   "license": "ISC",
   "description": "",
   "dependencies": {
+    "meyda": "^5.6.3",
     "three": "^0.185.1",
     "vite": "^8.1.3"
   }

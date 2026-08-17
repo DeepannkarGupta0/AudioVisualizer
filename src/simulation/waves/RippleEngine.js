@@ -8,10 +8,21 @@ import Ripple from './Ripple.js';
  * mathematically via superposition to achieve perfectly smooth wave merging.
  */
 export default class RippleEngine {
-    constructor() {
+    /**
+     * @param {number} size Grid resolution (size x size)
+     * @param {number} worldRadius Physical radius of the petri dish
+     */
+    constructor(size = 64, worldRadius = 1.85) {
         /** @type {Set<Ripple>} Collection of active parametric ripples */
         this._ripples = new Set();
         
+        this.size = size;
+        this.worldRadius = worldRadius;
+        this.dx = (worldRadius * 2.0) / (size - 1);
+        
+        // Cache grid for fast physics solver lookups
+        this.data = new Float32Array(this.size * this.size);
+
         this.debugSpawnTimer = 0;
     }
 
@@ -41,6 +52,23 @@ export default class RippleEngine {
         
         for (const r of dead) {
             this._ripples.delete(r);
+        }
+
+        // Cache all active ripples into the grid for O(1) physics lookups
+        this.data.fill(0);
+        if (this._ripples.size > 0) {
+            for (let j = 0; j < this.size; j++) {
+                const z = j * this.dx - this.worldRadius;
+                const rowOffset = j * this.size;
+                for (let i = 0; i < this.size; i++) {
+                    const x = i * this.dx - this.worldRadius;
+                    let total = 0;
+                    for (const ripple of this._ripples) {
+                        total += ripple.sample(x, z);
+                    }
+                    this.data[rowOffset + i] = total;
+                }
+            }
         }
     }
 

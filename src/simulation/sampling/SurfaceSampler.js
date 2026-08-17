@@ -10,11 +10,13 @@ export default class SurfaceSampler {
      * @param {import('../surface/PressureSolver.js').default} pressureSolver 
      * @param {import('../field/EnergyField.js').default} energyField 
      * @param {import('../waves/RippleEngine.js').default} rippleEngine 
+     * @param {import('../formation/FormationSolver.js').default} formationSolver 
      */
-    constructor(pressureSolver, energyField, rippleEngine) {
+    constructor(pressureSolver, energyField, rippleEngine, formationSolver) {
         this.pressureSolver = pressureSolver;
         this.energyField = energyField;
         this.rippleEngine = rippleEngine;
+        this.formationSolver = formationSolver;
 
         // Epsilon for finite difference calculations
         this.eps = 0.05;
@@ -33,14 +35,24 @@ export default class SurfaceSampler {
         const e = this.eps;
 
         // 1. Height & Energy
-        const height = this.pressureSolver.sample(x, z);
-        const energy = this.energyField.sample(x, z) + this.rippleEngine.sample(x, z);
+        // Base fluid height (scaled down to reduce the "mountain" effect) + distinct spike formations
+        const basePressure = this.pressureSolver.sample(x, z) * 0.3;
+        const spikeHeight = this.formationSolver ? this.formationSolver.sample(x, z).height : 0;
+        
+        // Add clean surface ripples directly to geometry, bypassing the slow physics solver
+        const rippleHeight = this.rippleEngine ? this.rippleEngine.sample(x, z) * 1.5 : 0;
+        
+        const height = basePressure + spikeHeight + rippleHeight;
+        
+        // Wait, RippleEngine was cached in PressureSolver in previous step.
+        // Let's keep the energy sample simple.
+        const energy = this.energyField.sample(x, z);
 
-        // 2. Sample neighbors for finite differences
-        const hL = this.pressureSolver.sample(x - e, z);
-        const hR = this.pressureSolver.sample(x + e, z);
-        const hU = this.pressureSolver.sample(x, z - e);
-        const hD = this.pressureSolver.sample(x, z + e);
+        // 2. Sample neighbors for finite differences (using only base pressure for smooth normals)
+        const hL = this.pressureSolver.sample(x - e, z) * 0.3;
+        const hR = this.pressureSolver.sample(x + e, z) * 0.3;
+        const hU = this.pressureSolver.sample(x, z - e) * 0.3;
+        const hD = this.pressureSolver.sample(x, z + e) * 0.3;
 
         // 3. Gradient (Slope) -> Central difference
         const gradient = {

@@ -31,7 +31,7 @@ export default class MagneticWorld {
         });
 
         this.pressureRing = new PressureRing({
-            baseStrength: 0.05,
+            baseStrength: 0.12, // Increased from 0.05 for more edge activity
             ringRadius: 1.7,
             thickness: 0.3
         });
@@ -64,4 +64,40 @@ export default class MagneticWorld {
     get globalEnergy() { return this._globalEnergy; }
     get events() { return this._events.values(); }
     get ripples() { return this._ripples.values(); }
+
+    // ── Spatial Sampling ───────────────────────────────────────────────────
+
+    /**
+     * Sample the combined static magnetic field at a world coordinate.
+     * Called per-cell by PressureSolver every physics tick.
+     *
+     * Combines:
+     *   • CentralMagnet — Gaussian blob at the origin
+     *   • PressureRing  — Toroidal Gaussian ring at ringRadius
+     *
+     * @param {number} x World X
+     * @param {number} z World Z
+     * @returns {number} Combined magnetic scalar value at (x, z)
+     */
+    sample(x, z) {
+        let value = 0;
+
+        // ── Central Magnet — radial Gaussian ──────────────────────────────
+        const centralStr = this.centralMagnet.getCurrentStrength();
+        if (centralStr > 0.0001) {
+            const r2 = x * x + z * z;
+            const sigma2 = 2.0 * this.centralMagnet.radius * this.centralMagnet.radius;
+            value += centralStr * Math.exp(-r2 / sigma2);
+        }
+
+        // ── Pressure Ring — toroidal Gaussian ─────────────────────────────
+        const ringStr = this.pressureRing.getCurrentStrength();
+        if (ringStr > 0.0001) {
+            const dist = Math.sqrt(x * x + z * z);
+            const distToRing = dist - this.pressureRing.ringRadius;
+            value += ringStr * Math.exp(-(distToRing * distToRing) * this.pressureRing._sigma_inv2);
+        }
+
+        return value;
+    }
 }

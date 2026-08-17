@@ -31,7 +31,7 @@ export default class SpikeRenderer extends THREE.InstancedMesh {
         // Increase base radius to create overlap and clustering.
         // A radius > d ensures adjacent spikes merge bases.
         const spikeRadius = d * 1.25;
-        const spikeHeight = 0.1; // base unit height — scaled by spring each frame
+        const spikeHeight = 0.18; // base unit height — scaled by pressure each frame
 
         // Use a Cone-like base with a slightly rounded/blunt tip for a "mountain" look
         const tipRadius = spikeRadius * 0.12; // not perfectly pointy
@@ -96,6 +96,14 @@ export default class SpikeRenderer extends THREE.InstancedMesh {
         const dummy = this._dummy;
         for (let i = 0; i < positions.length; i++) {
             dummy.position.copy(positions[i]);
+            
+            // Fix C: Give spikes a small random initial lean at spawn to break the grid pattern
+            dummy.rotation.set(
+                (Math.random() - 0.5) * 0.06,
+                0,
+                (Math.random() - 0.5) * 0.06
+            );
+            
             dummy.scale.set(1, 1, 1);
             dummy.updateMatrix();
             this.setMatrixAt(i, dummy.matrix);
@@ -118,10 +126,15 @@ export default class SpikeRenderer extends THREE.InstancedMesh {
             const pos  = positions[i];
             const data = sampler.sample(pos);
 
-            // Visualization Mode: Raw Pressure
-            // The user requested to disable the rendering tricks (log curve, clamping)
-            // to directly visualize the physical output of the wave equation.
-            const scaledHeight = Math.max(0.01, data.height);
+            // Hyperbolic height compression.
+            // Formula: visual = raw / (1 + raw * k)
+            // k = 0.06 → asymptote ≈ 16.7 scale units.
+            // spikeHeight base = 0.18, so max visual height ≈ 3.0 world units.
+            // This gives dramatic ferrofluid spikes while still preventing infinite growth.
+            // For small pressures (<0.5) the formula is nearly linear — stays reactive.
+            const k = 0.06;
+            const rawHeight = Math.max(0, data.height);
+            const scaledHeight = Math.max(0.01, rawHeight / (1.0 + rawHeight * k));
 
             dummy.position.copy(pos);
             dummy.scale.set(1, scaledHeight, 1);

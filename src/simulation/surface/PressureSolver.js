@@ -29,10 +29,14 @@ export default class PressureSolver {
         this.tempPressure = new Float32Array(cellCount).fill(0);
 
         // Wave Equation Constants
-        this.attractionRate = 45.0; // How strongly the magnetic field pulls fluid up
-        this.gravity = 12.0;        // Restoring force pulling fluid down to 0
-        this.tension = 8.0;         // Wave propagation speed (c^2) / surface tension
-        this.damping = 2.5;         // Momentum decay (friction)
+        // Tuning guide:
+        //   equilibrium pressure = (attractionRate * magField) / gravity
+        //   A bass pulse magField ~1.0 should give equilibrium pressure ~3-4 max.
+        //   After the pulse dies, gravity + damping must pull it back to zero quickly.
+        this.attractionRate = 60.0; // Magnetic pull strength — keep moderate so spikes CAN fall
+        this.gravity = 18.0;        // Restoring force — must dominate when magField is near zero
+        this.tension = 6.0;         // Wave propagation / surface tension
+        this.damping = 5.5;         // Friction — higher = faster collapse back to rest
 
         this.heightScale = 1.0;     // Multiplier mapping pressure to derived geometric height
     }
@@ -85,8 +89,7 @@ export default class PressureSolver {
                     magField += ringStr * Math.exp(-(distToRing * distToRing) * ringInv2);
                     magField += energyField.data[idx];
 
-                    // Ripples act as expanding waves of magnetic attraction
-                    magField += rippleEngine.sample(worldX, worldZ);
+                    // (RippleEngine has been decoupled from the slow physics solver)
 
                     // 2. Compute Laplacian (Surface Tension / Wave Propagation)
                     let laplacian = 0;

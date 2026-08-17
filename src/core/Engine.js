@@ -9,10 +9,11 @@ import Lighting from '../scene/Lighting.js';
 import MagneticWorld from '../simulation/world/MagneticWorld.js';
 import EventQueue from '../simulation/events/EventQueue.js';
 import BehaviourEngine from '../simulation/behaviour/BehaviourEngine.js';
-import AudioAnalyser from '../audio/AudioAnalyser.js';
+import SmartAudioAnalyser from '../audio/SmartAudioAnalyser.js';
 import EnergyField from '../simulation/field/EnergyField.js';
 import RippleEngine from '../simulation/waves/RippleEngine.js';
 import PressureSolver from '../simulation/surface/PressureSolver.js';
+import FormationSolver from '../simulation/formation/FormationSolver.js';
 import SurfaceSampler from '../simulation/sampling/SurfaceSampler.js';
 
 // Rendering
@@ -85,12 +86,13 @@ export default class Engine {
 
         this.magneticWorld = new MagneticWorld();
         this.eventQueue = new EventQueue(this.magneticWorld);
-        this.rippleEngine = new RippleEngine();
+        this.rippleEngine = new RippleEngine(64, 1.85);
         this.behaviourEngine = new BehaviourEngine(this.eventQueue, this.magneticWorld, this.rippleEngine);
-        this.audioAnalyser = new AudioAnalyser(this.behaviourEngine);
+        this.audioAnalyser = new SmartAudioAnalyser(this.behaviourEngine);
 
         this.energyField = new EnergyField(64, 1.85);
         this.pressureSolver = new PressureSolver(64, 1.85);
+        this.formationSolver = new FormationSolver(1.85);
 
         // ── Rendering layer ──────────────────────────────────────────────────
         this.spikeRenderer = new SpikeRenderer({ count: 2000, dishRadius: 1.85, baseY: 0.08 });
@@ -100,7 +102,8 @@ export default class Engine {
         this.surfaceSampler = new SurfaceSampler(
             this.pressureSolver,
             this.energyField,
-            this.rippleEngine
+            this.rippleEngine,
+            this.formationSolver
         );
 
         // ── Timer ────────────────────────────────────────────────────────────
@@ -150,6 +153,9 @@ export default class Engine {
             this.rippleEngine,
             this.magneticWorld
         );
+
+        // Break continuous pressure into distinct spike nodes (Rosensweig clusters)
+        this.formationSolver.update(dt, this.pressureSolver);
 
         // ── 6. Render — read spring heights, build instance matrices ──────
         this.spikeRenderer.render(this.surfaceSampler);

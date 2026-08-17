@@ -1,3 +1,4 @@
+import CentralPulse from '../events/types/CentralPulse.js';
 import RipplePulse  from '../events/types/RipplePulse.js';
 
 /**
@@ -56,8 +57,19 @@ export default class BehaviourEngine {
         this.bassTimer = 0;
         this.bassEnergy = strength;
 
-        // 2. Excite the permanent CentralMagnet to start charging
-        this.world.centralMagnet.excite(0.5 + strength * 0.8);
+        // 2. Excite the permanent CentralMagnet to briefly enhance the spike's peak.
+        //    Keep this low — the CentralMagnet's decayRate will return it to baseline
+        //    in ~0.3s, which is what allows the spike to fall back.
+        this.world.centralMagnet.excite(0.3 + strength * 0.3);
+
+        // 3. Inject a CentralPulse into the EventQueue so EnergyField has real data.
+        //    This is what actually drives the pressure solver spike.
+        //    Short lifetime is critical — it must die quickly so gravity can pull the surface back.
+        this.eventQueue.world.addEvent(new CentralPulse({
+            strength: 0.5 + strength * 0.5,   // 0.5–1.0 — enough for a clear spike
+            radius:   0.06 + strength * 0.04, // tighter focus at center to form a sharp spike, not a mountain
+            lifetime: 0.15 + strength * 0.1   // 0.15–0.25s — spike fires fast, dies fast
+        }));
 
         console.log(`[BehaviourEngine] BASS ATTACK — strength ${strength.toFixed(2)}`);
     }
@@ -70,14 +82,25 @@ export default class BehaviourEngine {
         const count = 1 + Math.round(strength * 2); // 1–3 ripples per mid event
 
         for (let i = 0; i < count; i++) {
-            // Spawn an expanding ring wave from the center
+            // Spawn an expanding ring wave in the RippleEngine (visual travelling wave)
             this.rippleEngine.spawnRipple({
                 origin:    { x: 0, z: 0 },
                 energy:    0.3 + strength * 0.4,
-                speed:     0.8 + strength * 0.3 + (i * 0.2), // slightly offset speeds if multiple
+                speed:     0.8 + strength * 0.3 + (i * 0.2),
                 decay:     0.7,
                 thickness: 0.1 + strength * 0.05
             });
+
+            // Also inject a RipplePulse into the EventQueue so EnergyField
+            // registers a localised energy source for the pressure solver.
+            const angle = (i / count) * Math.PI * 2;
+            const r = 0.3 + Math.random() * 0.5;
+            this.eventQueue.world.addEvent(new RipplePulse({
+                position: { x: Math.cos(angle) * r, z: Math.sin(angle) * r },
+                velocity: { x: (Math.random() - 0.5) * 0.3, z: (Math.random() - 0.5) * 0.3 },
+                strength: 0.5 + strength * 0.6,
+                lifetime: 0.4 + strength * 0.3
+            }));
         }
 
         console.log(`[BehaviourEngine] MID   — ${count} ripples, str ${strength.toFixed(2)}`);
@@ -88,7 +111,7 @@ export default class BehaviourEngine {
      * @param {number} [strength=1.0]
      */
     triggerTreble(strength = 1.0) {
-        const count = 2 + Math.round(strength * 3); 
+        const count = 2 + Math.round(strength * 3);
 
         for (let i = 0; i < count; i++) {
             // Tiny, fast concentric ripples for the treble "sparkle" feel
@@ -96,9 +119,21 @@ export default class BehaviourEngine {
                 origin:    { x: 0, z: 0 },
                 energy:    0.1 + strength * 0.2,
                 speed:     1.5 + Math.random() * 0.8,
-                decay:     2.0,   // dies fast
+                decay:     2.0,
                 thickness: 0.05 + Math.random() * 0.03
             });
+
+            // Scatter small RipplePulse events at random positions around the dish
+            // so the EnergyField has surface-wide treble texture.
+            const angle = Math.random() * Math.PI * 2;
+            const r = 0.2 + Math.random() * 1.2;
+            this.eventQueue.world.addEvent(new RipplePulse({
+                position: { x: Math.cos(angle) * r, z: Math.sin(angle) * r },
+                velocity: { x: (Math.random() - 0.5) * 0.2, z: (Math.random() - 0.5) * 0.2 },
+                strength: 0.2 + strength * 0.3,
+                radius:   0.12 + Math.random() * 0.08,
+                lifetime: 0.2 + strength * 0.15
+            }));
         }
 
         console.log(`[BehaviourEngine] TREBLE — ${count} micro sparks, str ${strength.toFixed(2)}`);

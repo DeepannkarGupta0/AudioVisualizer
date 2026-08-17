@@ -63,7 +63,12 @@ export default class Ripple {
         // As radius grows, the energy spreads out along the circumference
         const spatialDecay = 1.0 / (1.0 + this.radius);
 
-        // Evaluate Gaussian ring centered on the crest
-        return this.energy * spatialDecay * Math.exp(-(distToCrest * distToCrest) * this._sigma_inv2);
+        // Evaluate Mexican Hat wavelet (second derivative of Gaussian).
+        // This guarantees a positive crest followed by a negative trough,
+        // which simulates true volume-conserving fluid displacement.
+        const xSq = distToCrest * distToCrest;
+        const normalizedSq = xSq * 2.0 * this._sigma_inv2; // x^2 / thickness^2
+        
+        return this.energy * spatialDecay * (1.0 - normalizedSq) * Math.exp(-normalizedSq * 0.5);
     }
 }
