@@ -3,11 +3,13 @@
 Real-time WebGL ferrofluid visualizer driven by a dual-path audio pipeline and a raymarched signed-distance-field (SDF) renderer in a dark studio smoked-glass chamber.
 
 <p align="center">
-  <img src="docs/media/demo.gif" alt="ChaosByDesign live ferrofluid demo" width="720" />
+  <a href="https://chaos-by-design-two.vercel.app"><strong>Live Demo: chaos-by-design-two.vercel.app</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="docs/media/demo.mp4">Watch MP4 clip (142 KB)</a>
 </p>
 
 <p align="center">
-  <a href="docs/media/demo.mp4">Watch MP4 clip (142 KB)</a>
+  <img src="docs/media/demo.gif" alt="ChaosByDesign live ferrofluid demo" width="720" />
 </p>
 
 ## Gallery
