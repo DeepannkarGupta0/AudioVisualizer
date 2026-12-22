@@ -1,247 +1,173 @@
-import CentralPulse from '../events/types/CentralPulse.js';
-import RipplePulse  from '../events/types/RipplePulse.js';
-
 /**
- * BehaviourEngine — Maps high-level audio intent to simulation events.
+ * BehaviourEngine — Drives the raymarched ferrofluid electromagnet directly
+ * from live audio envelopes and overlapping radial shockwaves.
  *
- * Responsibilities:
- *   - Translate musical events (Bass, Mid, Treble, Silence) into MagneticEvents.
- *   - Inject those events into the EventQueue AND spawn real Ripple waves via RippleEngine.
- *   - Expose debug controls so each event type can be triggered manually.
- *
- * Zero rendering logic.
- * Zero FFT / audio analysis.
- * Zero simulation physics.
+ * No random 360° smacks, no hard-resetting single ripple, no legacy unused solvers.
  */
 export default class BehaviourEngine {
-    /**
-     * @param {import('../events/EventQueue.js').default} eventQueue
-     * @param {import('../world/MagneticWorld.js').default} world
-     * @param {import('../waves/RippleEngine.js').default} rippleEngine
-     */
-    constructor(eventQueue, world, rippleEngine) {
-        this.eventQueue   = eventQueue;
-        this.world        = world;
-        this.rippleEngine = rippleEngine;  // ← CRITICAL: needed to spawn actual expanding waves
+    constructor() {
+        this.time = 0;
+        this.ambientEnergy = 0;
 
-        // ── Bass State Machine ───────────────────────────────────────────────
-        this.bassState  = 'IDLE'; // 'IDLE', 'ATTACK', 'HOLD', 'RELEASE'
-        this.bassTimer  = 0;
-        this.bassEnergy = 0;
+        // Live audio targets (updated every frame by SmartAudioAnalyser)
+        this.targetBass = 0;
+        this.targetMid = 0;
+        this.targetTreble = 0;
+        this.targetRms = 0;
 
-        // ── Phase B: optional formation debug reference (set via setFormationSolver) ──
-        this._formationSolver = null;
+        // Smoothed continuous envelopes
+        this.bassEnv = 0;
+        this.midEnv = 0;
+        this.trebleEnv = 0;
+        this.rmsEnv = 0;
 
-        // ── Debug keyboard controls ──────────────────────────────────────────
+        // Fast decaying transient punches (0ms-lag kicks)
+        this.bassPunch = 0;
+        this.midPunch = 0;
+        this.treblePunch = 0;
+
+        // Overlapping radial bass waves (never snaps previous wave out of existence!)
+        this.waves = [];
+        this.maxWaves = 5;
+
+        // Smooth regional mid-frequency lobe drift (incommensurate gentle motion)
+        this.lobePhaseA = 0;
+        this.lobePhaseB = 1.7;
+
+        // Debug keyboard controls
         this._boundKeyDown = this._onKeyDown.bind(this);
         window.addEventListener('keydown', this._boundKeyDown);
 
         console.log(
             '[BehaviourEngine] Debug controls ready:\n' +
-            '  [B] — Bass hit\n' +
-            '  [M] — Mid burst\n' +
-            '  [T] — Treble scatter\n' +
-            '  [S] — Silence (ambient)\n' +
-            '  [F] — Toggle FormationSolver diagnostic log'
+            '  [B] — Bass pulse\n' +
+            '  [M] — Mid swell\n' +
+            '  [T] — Treble shimmer\n' +
+            '  [S] — Silence (settle flat)'
         );
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    //  Public trigger API — called by AudioAnalyser or manually via debug.
-    //  Each method encodes the editorial intent for that frequency band.
-    // ─────────────────────────────────────────────────────────────────────────
+    setAudioLevels({ bass = 0, mid = 0, treble = 0, rms = 0 }) {
+        this.targetBass = bass;
+        this.targetMid = mid;
+        this.targetTreble = treble;
+        this.targetRms = rms;
+    }
 
-    /**
-     * Bass hit — Modulates the permanent CentralMagnet and spawns an outward shockwave.
-     * @param {number} [strength=1.0] Normalised band energy 0–2+
-     */
+    setAmbientEnergy(energy) {
+        this.ambientEnergy = Math.max(0, Math.min(1, energy));
+    }
+
     triggerBass(strength = 1.0) {
-        // 1. Transition to ATTACK phase
-        this.bassState = 'ATTACK';
-        this.bassTimer = 0;
-        this.bassEnergy = strength;
+        const s = Math.min(1.2, Math.max(0.25, strength));
+        // Subtle radial shockwave accent only; main height stays locked to real <180Hz coil current
+        this.bassPunch = Math.min(0.22, Math.max(this.bassPunch, s * 0.14));
 
-        // 2. Excite the permanent CentralMagnet to briefly enhance the spike's peak.
-        //    Keep this low — the CentralMagnet's decayRate will return it to baseline
-        //    in ~0.3s, which is what allows the spike to fall back.
-        this.world.centralMagnet.excite(0.3 + strength * 0.3);
-
-        // 3. Inject a CentralPulse into the EventQueue so EnergyField has real data.
-        //    This is what actually drives the pressure solver spike.
-        //    Short lifetime is critical — it must die quickly so gravity can pull the surface back.
-        this.eventQueue.world.addEvent(new CentralPulse({
-            strength: 0.5 + strength * 0.5,   // 0.5–1.0 — enough for a clear spike
-            radius:   0.06 + strength * 0.04, // tighter focus at center to form a sharp spike, not a mountain
-            lifetime: 0.15 + strength * 0.1   // 0.15–0.25s — spike fires fast, dies fast
-        }));
-
-        console.log(`[BehaviourEngine] BASS ATTACK — strength ${strength.toFixed(2)}`);
+        this.waves.push({
+            radius: 0.0,
+            amp: Math.min(0.45, 0.16 + s * 0.18),
+            speed: 3.2 + s * 0.6
+        });
+        if (this.waves.length > this.maxWaves) {
+            this.waves.shift();
+        }
     }
 
-    /**
-     * Mid burst — Spawns concentric waves from the center to represent middle frequencies.
-     * @param {number} [strength=1.0]
-     */
     triggerMid(strength = 1.0) {
-        const count = 1 + Math.round(strength * 2); // 1–3 ripples per mid event
-
-        for (let i = 0; i < count; i++) {
-            // Spawn an expanding ring wave in the RippleEngine (visual travelling wave)
-            this.rippleEngine.spawnRipple({
-                origin:    { x: 0, z: 0 },
-                energy:    0.3 + strength * 0.4,
-                speed:     0.8 + strength * 0.3 + (i * 0.2),
-                decay:     0.7,
-                thickness: 0.1 + strength * 0.05
-            });
-
-            // Also inject a RipplePulse into the EventQueue so EnergyField
-            // registers a localised energy source for the pressure solver.
-            const angle = (i / count) * Math.PI * 2;
-            const r = 0.3 + Math.random() * 0.5;
-            this.eventQueue.world.addEvent(new RipplePulse({
-                position: { x: Math.cos(angle) * r, z: Math.sin(angle) * r },
-                velocity: { x: (Math.random() - 0.5) * 0.3, z: (Math.random() - 0.5) * 0.3 },
-                strength: 0.5 + strength * 0.6,
-                lifetime: 0.4 + strength * 0.3
-            }));
-        }
-
-        console.log(`[BehaviourEngine] MID   — ${count} ripples, str ${strength.toFixed(2)}`);
+        const s = Math.min(1.2, Math.max(0.2, strength));
+        this.midPunch = Math.min(1.0, Math.max(this.midPunch, s * 0.65));
     }
 
-    /**
-     * Treble scatter — very fast concentric micro-waves from the center.
-     * @param {number} [strength=1.0]
-     */
     triggerTreble(strength = 1.0) {
-        const count = 2 + Math.round(strength * 3);
-
-        for (let i = 0; i < count; i++) {
-            // Tiny, fast concentric ripples for the treble "sparkle" feel
-            this.rippleEngine.spawnRipple({
-                origin:    { x: 0, z: 0 },
-                energy:    0.1 + strength * 0.2,
-                speed:     1.5 + Math.random() * 0.8,
-                decay:     2.0,
-                thickness: 0.05 + Math.random() * 0.03
-            });
-
-            // Scatter small RipplePulse events at random positions around the dish
-            // so the EnergyField has surface-wide treble texture.
-            const angle = Math.random() * Math.PI * 2;
-            const r = 0.2 + Math.random() * 1.2;
-            this.eventQueue.world.addEvent(new RipplePulse({
-                position: { x: Math.cos(angle) * r, z: Math.sin(angle) * r },
-                velocity: { x: (Math.random() - 0.5) * 0.2, z: (Math.random() - 0.5) * 0.2 },
-                strength: 0.2 + strength * 0.3,
-                radius:   0.12 + Math.random() * 0.08,
-                lifetime: 0.2 + strength * 0.15
-            }));
-        }
-
-        console.log(`[BehaviourEngine] TREBLE — ${count} micro sparks, str ${strength.toFixed(2)}`);
+        const s = Math.min(1.2, Math.max(0.15, strength));
+        this.treblePunch = Math.min(1.0, Math.max(this.treblePunch, s * 0.6));
     }
 
-    /**
-     * Silence — ambient resting state.
-     * Relaxes the permanent magnets back to baseline so the visualizer rests flat.
-     * @param {number} [strength=0.15]
-     */
-    triggerSilence(strength = 0.15) {
-        // Relax the permanent central magnet
-        this.world.centralMagnet.relax();
+    triggerSilence() {
+        this.targetBass = 0;
+        this.targetMid = 0;
+        this.targetTreble = 0;
+        this.targetRms = 0;
     }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    //  State Machine Update
-    // ─────────────────────────────────────────────────────────────────────────
 
     update(dt) {
-        if (this.bassState === 'IDLE') return;
+        const safeDt = Math.min(dt, 0.05);
+        this.time += safeDt;
 
-        this.bassTimer += dt;
+        const follow = (cur, target, attack, release) => {
+            const rate = target > cur ? attack : release;
+            return cur + (target - cur) * Math.min(1, rate * safeDt);
+        };
 
-        if (this.bassState === 'ATTACK') {
-            // Wait for the magnet to reach its peak (attackRate = 25.0, so ~0.08s is plenty)
-            if (this.bassTimer >= 0.08) {
-                this.bassState = 'HOLD';
-                this.bassTimer = 0;
-            }
-        } else if (this.bassState === 'HOLD') {
-            // Hold at the peak to store energy before releasing
-            if (this.bassTimer >= 0.05) {
-                this.bassState = 'RELEASE';
-                this.bassTimer = 0;
+        // Ultra-tight coil envelope tracking (minimal phase lag!)
+        this.bassEnv   = follow(this.bassEnv,   this.targetBass,   80.0, 26.0);
+        this.midEnv    = follow(this.midEnv,    this.targetMid,    24.0, 8.0);
+        this.trebleEnv = follow(this.trebleEnv, this.targetTreble, 28.0, 10.0);
+        this.rmsEnv    = follow(this.rmsEnv,    this.targetRms,    14.0, 5.0);
 
-                // ── The Release Phase ──
-                // 1. Relax the magnet so the center spike falls
-                this.world.centralMagnet.relax();
+        this.bassPunch   *= Math.exp(-20.0 * safeDt);
+        this.midPunch    *= Math.exp(-9.0 * safeDt);
+        this.treblePunch *= Math.exp(-14.0 * safeDt);
+        if (this.bassPunch < 0.001) this.bassPunch = 0;
+        if (this.midPunch < 0.001) this.midPunch = 0;
+        if (this.treblePunch < 0.001) this.treblePunch = 0;
 
-                // 2. Spawn the ripple precisely as the spike begins to fall
-                const strength = this.bassEnergy;
-                this.rippleEngine.spawnRipple({
-                    origin:    { x: 0, z: 0 },
-                    energy:    0.5 + strength * 0.4,
-                    speed:     1.4 + strength * 0.4,
-                    decay:     0.8,
-                    thickness: 0.15 + strength * 0.05
-                });
-                
-                console.log(`[BehaviourEngine] BASS RELEASE — ripple spawned`);
-            }
-        } else if (this.bassState === 'RELEASE') {
-            // Wait out the decay before allowing a full idle reset (though new hits interrupt this)
-            if (this.bassTimer >= 0.2) {
-                this.bassState = 'IDLE';
-                this.bassTimer = 0;
+        // Advance & cull overlapping radial waves quickly so they don't lag onto the offbeat
+        for (let i = this.waves.length - 1; i >= 0; i--) {
+            const w = this.waves[i];
+            w.radius += w.speed * safeDt;
+            w.amp *= Math.exp(-6.5 * safeDt);
+            if (w.amp < 0.015 || w.radius > 1.6) {
+                this.waves.splice(i, 1);
             }
         }
+
+        // Gentle organic phase drift for regional magnetic swelling
+        this.lobePhaseA += safeDt * (0.38 + this.midEnv * 0.55);
+        this.lobePhaseB += safeDt * (0.23 + this.bassEnv * 0.25);
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
     /**
-     * Update the global ambient energy scalar based on continuous audio analysis.
-     * Called each frame by AudioAnalyser with a smoothed total energy value (0‑1).
-     * This drives the liquid's breathing and overall visual intensity.
-     * @param {number} energy Normalised total energy (0–1)
+     * Evaluate combined radial wave boost at normalized radial distance r ∈ [0, 1].
      */
-    setAmbientEnergy(energy) {
-        // Clamp to safe range and forward to world state.
-        const clamped = Math.max(0, Math.min(1, energy));
-        this.world.setGlobalEnergy(clamped);
+    sampleWaves(r) {
+        let sum = 0;
+        for (let i = 0; i < this.waves.length; i++) {
+            const w = this.waves[i];
+            const d = (r - w.radius) / 0.22;
+            sum += w.amp * Math.exp(-d * d);
+        }
+        return Math.min(1.0, sum);
     }
 
-    //  Debug keyboard handler
-    // ─────────────────────────────────────────────────────────────────────────
+    getBlobState() {
+        // Locked directly to real-time <180Hz coil current + tiny kick wave accent
+        const magDrive = Math.min(1.25, this.bassEnv * 1.08 + this.bassPunch);
+        const midDrive = Math.min(1.0, this.midEnv * 0.72 + this.midPunch * 0.45);
+        const trebleDrive = Math.min(1.0, this.trebleEnv * 0.7 + this.treblePunch * 0.5);
 
-    /**
-     * Inject a FormationSolver reference so the 'F' debug key works.
-     * Called by Engine after both BehaviourEngine and FormationSolver are constructed.
-     * @param {import('../formation/FormationSolver.js').default} formationSolver
-     */
-    setFormationSolver(formationSolver) {
-        this._formationSolver = formationSolver;
+        return {
+            time: this.time,
+            magDrive,
+            bassEnv: this.bassEnv,
+            midDrive,
+            trebleDrive,
+            rmsEnv: this.rmsEnv,
+            lobePhaseA: this.lobePhaseA,
+            lobePhaseB: this.lobePhaseB,
+            sampleWaves: (r) => this.sampleWaves(r)
+        };
     }
 
     _onKeyDown(e) {
         switch (e.key.toLowerCase()) {
-            case 'b': this.triggerBass(0.8 + Math.random() * 0.6);      break;
-            case 'm': this.triggerMid(0.6 + Math.random() * 0.6);       break;
-            case 't': this.triggerTreble(0.5 + Math.random() * 0.7);    break;
-            case 's': this.triggerSilence(0.12 + Math.random() * 0.06); break;
-            // Phase B: toggle FormationSolver diagnostic output
-            case 'f':
-                if (this._formationSolver) {
-                    this._formationSolver.toggleDebug();
-                } else {
-                    console.warn('[BehaviourEngine] No FormationSolver attached — call setFormationSolver() first.');
-                }
-                break;
+            case 'b': this.triggerBass(0.9 + Math.random() * 0.35);     break;
+            case 'm': this.triggerMid(0.65 + Math.random() * 0.4);      break;
+            case 't': this.triggerTreble(0.55 + Math.random() * 0.5);   break;
+            case 's': this.triggerSilence();                            break;
         }
     }
 
-    /** Release keyboard listeners on teardown. */
     dispose() {
         window.removeEventListener('keydown', this._boundKeyDown);
     }

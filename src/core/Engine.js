@@ -1,116 +1,101 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 
-// Scene
-import PetriDish from '../scene/PetriDish.js';
-import Lighting from '../scene/Lighting.js';
-
-import MagneticWorld from '../simulation/world/MagneticWorld.js';
-import EventQueue from '../simulation/events/EventQueue.js';
 import BehaviourEngine from '../simulation/behaviour/BehaviourEngine.js';
+import FerrofluidSim from '../simulation/FerrofluidSim.js';
 import SmartAudioAnalyser from '../audio/SmartAudioAnalyser.js';
-import EnergyField from '../simulation/field/EnergyField.js';
-import RippleEngine from '../simulation/waves/RippleEngine.js';
-import PressureSolver from '../simulation/surface/PressureSolver.js';
-import FormationSolver from '../simulation/formation/FormationSolver.js';
-import SurfaceSampler from '../simulation/sampling/SurfaceSampler.js';
-
-// Rendering
 import SpikeRenderer from '../rendering/SpikeRenderer.js';
 
 /**
- * Engine — pure orchestrator.
+ * Engine — clean orchestrator for the raymarched dipole-swarm ferrofluid visualizer.
  *
- * tick() pipeline order:
- *   audio → behaviour → (clear source) → attractors → ripple → springs → render
- *
- * No simulation logic lives here.
- * No rendering logic lives here.
- *
- * Simulation pipeline:
- *   AudioAnalyser
- *     ↓  raw band energies
- *   BehaviourEngine
- *     ↓  smoothed energy, onset flags, ambient scalar
- *   AttractorSystem          ← reads BehaviourSnapshot, writes MagneticField.source
- *     ↓
- *   RippleEngine             ← integrates wave equation on MagneticField
- *     ↓
- *   MagneticField.height     ← scalar surface, sampled by SpringField
- *     ↓
- *   SpringField              ← smooths height into per-spike positions
- *     ↓
- *   SpikeRenderer            ← reads spring heights, no simulation logic
+ * Pipeline:
+ *   SmartAudioAnalyser (180Hz native coil tap + queued 1024-FFT Meyda; file/drop/mic)
+ *     -> BehaviourEngine (coil current envelope, radial waves, mid swirl, treble)
+ *     -> FerrofluidSim   (28 dipole peaks, dual-magnet split, droplets, volume conservation)
+ *     -> SpikeRenderer   (raymarched SDF obsidian fluid + refracting smoked glass dish)
  */
 export default class Engine {
     constructor(container) {
         this.container = container;
 
-        // ── WebGL Renderer ──────────────────────────────────────────────────
-        this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+        this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
         this.renderer.setSize(window.innerWidth, window.innerHeight);
-        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-        this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-        this.renderer.toneMappingExposure = 1.2;
-        this.renderer.shadowMap.enabled = true;
-        this.renderer.shadowMap.type = THREE.PCFShadowMap;
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+        this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
         container.appendChild(this.renderer.domElement);
 
-        // ── Scene ───────────────────────────────────────────────────────────
         this.scene = new THREE.Scene();
         this.scene.background = new THREE.Color(0x000000);
 
-        // Soft HDR environment map
-        const pmrem = new THREE.PMREMGenerator(this.renderer);
-        pmrem.compileEquirectangularShader();
-        this.scene.environment = pmrem.fromScene(new RoomEnvironment()).texture;
+        this.camera = new THREE.PerspectiveCamera(40, window.innerWidth / window.innerHeight, 0.1, 100);
+        this.camera.position.set(0, 2.35, 4.9);
 
-        // ── Camera ──────────────────────────────────────────────────────────
-        this.camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
-        this.camera.position.set(0, 3, 6);
-
-        // ── Controls ────────────────────────────────────────────────────────
         this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+        this.controls.target.set(0, 0.22, 0);
         this.controls.enableDamping = true;
-        this.controls.dampingFactor = 0.05;
+        this.controls.dampingFactor = 0.06;
         this.controls.enablePan = false;
-        this.controls.minDistance = 2;
-        this.controls.maxDistance = 20;
+        this.controls.minDistance = 2.0;
+        this.controls.maxDistance = 12.0;
+        this.controls.minPolarAngle = 0.12;
+        this.controls.maxPolarAngle = Math.PI * 0.475;
+        this.controls.update();
 
-        // ── Scene objects ────────────────────────────────────────────────────
-        this.scene.add(new PetriDish());
-        this.scene.add(new Lighting());
-
-        // ── Simulation pipeline ──────────────────────────────────────────────
-
-        this.magneticWorld = new MagneticWorld();
-        this.eventQueue = new EventQueue(this.magneticWorld);
-        this.rippleEngine = new RippleEngine(64, 1.85);
-        this.behaviourEngine = new BehaviourEngine(this.eventQueue, this.magneticWorld, this.rippleEngine);
+        this.behaviourEngine = new BehaviourEngine();
         this.audioAnalyser = new SmartAudioAnalyser(this.behaviourEngine);
-
-        this.energyField = new EnergyField(64, 1.85);
-        this.pressureSolver = new PressureSolver(64, 1.85);
-        this.formationSolver = new FormationSolver(1.85);
-
-        // ── Rendering layer ──────────────────────────────────────────────────
-        this.spikeRenderer = new SpikeRenderer({ count: 2000, dishRadius: 1.85, baseY: 0.08 });
+        this.ferrofluidSim = new FerrofluidSim();
+        this.spikeRenderer = new SpikeRenderer();
         this.scene.add(this.spikeRenderer);
 
-        // The sampler bridges the simulation and the renderer
-        this.surfaceSampler = new SurfaceSampler(
-            this.pressureSolver,
-            this.energyField,
-            this.rippleEngine,
-            this.formationSolver
-        );
+        // ── HUD, Minimal Auto-Hiding Audio Controls & Drag-and-Drop ─────────
+        this._hud = this._createSyncHud();
+        this._hudVisible = false;
+        this._controlsUI = this._createControlsBar();
+        this._dropOverlay = this._createDropOverlay();
+        this._setupDragDrop();
 
-        // Phase B: give BehaviourEngine a read-only reference for 'F' key diagnostics
-        this.behaviourEngine.setFormationSolver(this.formationSolver);
+        this._boundDebugKey = (e) => {
+            const k = e.key.toLowerCase();
+            if (k === 'd') {
+                console.log('[FerrofluidSim]', this.ferrofluidSim.getStats());
+            } else if (k === 'a') {
+                this._toggleHud();
+            } else if (e.code === 'Space' && this.audioAnalyser.isInitialized) {
+                e.preventDefault();
+                this.audioAnalyser.togglePlayPause();
+                this._refreshControls();
+            }
+        };
+        window.addEventListener('keydown', this._boundDebugKey);
 
+        // Read-only telemetry accessor for live sync verification
+        window.__ferroTelemetry = () => {
+            const sim = this.ferrofluidSim;
+            const audio = this.audioAnalyser;
+            const st = this.behaviourEngine.getBlobState();
+            let maxH = 0;
+            for (let i = 0; i < sim.packedSpikes.length; i++) {
+                if (sim.packedSpikes[i].height > maxH) maxH = sim.packedSpikes[i].height;
+            }
+            return {
+                audioTime: +audio.lastAudioTime.toFixed(3),
+                paused: audio.audioElement ? audio.audioElement.paused : true,
+                coilBass: +audio.lastCoilBass.toFixed(3),
+                magDrive: +st.magDrive.toFixed(3),
+                midDrive: +st.midDrive.toFixed(3),
+                trebleDrive: +st.trebleDrive.toFixed(3),
+                coilH: +sim.coilH.toFixed(3),
+                activeSpikes: sim.activeCount,
+                droplets: sim.dropletCount,
+                splitAmount: +sim.splitAmount.toFixed(2),
+                maxSpikeH: +maxH.toFixed(3),
+                bodyR: +sim.bodyR.toFixed(3),
+                bodyH: +sim.bodyH.toFixed(3)
+            };
+        };
+        window.__ferroAudio = () => this.audioAnalyser.audioElement;
 
-        // ── Timer ────────────────────────────────────────────────────────────
         this._lastTime = performance.now();
         this._getDelta = () => {
             const now = performance.now();
@@ -119,91 +104,290 @@ export default class Engine {
             return dt;
         };
 
-        // ── Events ───────────────────────────────────────────────────────────
         window.addEventListener('resize', this.onResize.bind(this));
-
-        // ── Audio Start Overlay ──────────────────────────────────────────────
-        this._createStartOverlay();
-
-        // ── Loop ─────────────────────────────────────────────────────────────
+        this._startOverlay = this._createStartOverlay();
         this.renderer.setAnimationLoop(this.tick.bind(this));
     }
 
     tick() {
         const dt = this._getDelta();
 
-        // Process audio and trigger behavioural events
         this.audioAnalyser.update(dt);
-
-        // Advance the Behaviour Engine state machines
         this.behaviourEngine.update(dt);
 
-        // Advance the new V2 simulation architecture
-        this.magneticWorld.update(dt);
+        const audioState = this.behaviourEngine.getBlobState();
+        this.ferrofluidSim.update(dt, audioState);
 
-        // Advance event lifecycle — remove dead events
-        this.eventQueue.update(dt);
-
-        // Generate the continuous scalar energy field from active events
-        this.energyField.update(this.magneticWorld.events);
-
-        // Update analytical ripple waves
-        this.rippleEngine.update(dt);
-
-        // Integrate the physics pressure field to generate the final continuous surface
-        this.pressureSolver.update(
-            dt,
-            this.energyField,
-            this.rippleEngine,
-            this.magneticWorld
-        );
-
-        // Break continuous pressure into distinct spike nodes (Rosensweig clusters)
-        this.formationSolver.update(dt, this.pressureSolver);
-
-        // ── 6. Render — read spring heights, build instance matrices ──────
-        this.spikeRenderer.render(this.surfaceSampler);
-
-        // ── 7. Three.js ───────────────────────────────────────────────────
         this.controls.update();
+        this.spikeRenderer.render(this.camera, this.renderer, this.ferrofluidSim, audioState);
         this.renderer.render(this.scene, this.camera);
+
+        if (this._hudVisible) this._updateSyncHud(audioState);
+        if (this.audioAnalyser.isInitialized) this._refreshControls();
     }
 
     onResize() {
         this.camera.aspect = window.innerWidth / window.innerHeight;
         this.camera.updateProjectionMatrix();
         this.renderer.setSize(window.innerWidth, window.innerHeight);
-        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+    }
+
+    _toggleHud() {
+        this._hudVisible = !this._hudVisible;
+        this._hud.style.display = this._hudVisible ? 'block' : 'none';
+    }
+
+    _createSyncHud() {
+        const el = document.createElement('div');
+        Object.assign(el.style, {
+            position: 'fixed', top: '14px', left: '14px', display: 'none',
+            padding: '10px 12px', borderRadius: '8px',
+            background: 'rgba(6, 8, 12, 0.78)', border: '1px solid rgba(180, 200, 230, 0.16)',
+            color: '#d6e2f0', fontFamily: 'monospace', fontSize: '11px', lineHeight: '1.5',
+            pointerEvents: 'none', zIndex: '5000', minWidth: '198px',
+            backdropFilter: 'blur(8px)'
+        });
+        document.body.appendChild(el);
+        return el;
+    }
+
+    _updateSyncHud(st) {
+        const sim = this.ferrofluidSim;
+        const coil = this.audioAnalyser.lastCoilBass;
+        const bar = (v) => {
+            const pct = Math.min(100, Math.round(v * 100));
+            return `<span style="display:inline-block;width:78px;height:6px;background:#1a2230;border-radius:3px;overflow:hidden;vertical-align:middle;margin-left:6px;"><span style="display:block;width:${pct}%;height:100%;background:#7fb5ff;"></span></span>`;
+        };
+        this._hud.innerHTML =
+            `<div>COIL  ${coil.toFixed(2)}${bar(coil)}</div>` +
+            `<div>BASS  ${st.magDrive.toFixed(2)}${bar(Math.min(1, st.magDrive))}</div>` +
+            `<div>MID   ${st.midDrive.toFixed(2)}${bar(st.midDrive)}</div>` +
+            `<div>TREB  ${st.trebleDrive.toFixed(2)}${bar(st.trebleDrive)}</div>` +
+            `<div style="margin-top:4px;color:#8fa6c2;">spk: ${sim.activeCount}  drp: ${sim.dropletCount}  splt: ${sim.splitAmount.toFixed(2)}</div>` +
+            `<div style="color:#8fa6c2;">R: ${sim.bodyR.toFixed(2)}  t: ${this.audioAnalyser.lastAudioTime.toFixed(1)}s</div>`;
+    }
+
+    _createControlsBar() {
+        const bar = document.createElement('div');
+        Object.assign(bar.style, {
+            position: 'fixed', bottom: '18px', left: '50%', transform: 'translateX(-50%)',
+            display: 'flex', alignItems: 'center', gap: '10px',
+            padding: '8px 14px', borderRadius: '999px',
+            background: 'rgba(8, 11, 16, 0.72)', border: '1px solid rgba(190, 210, 240, 0.16)',
+            color: '#d8e3f2', fontFamily: 'system-ui, sans-serif', fontSize: '12px',
+            backdropFilter: 'blur(10px)', zIndex: '6000',
+            opacity: '0', pointerEvents: 'none', transition: 'opacity 0.28s ease',
+            maxWidth: '92vw'
+        });
+
+        const btnStyle = {
+            background: 'rgba(255,255,255,0.08)', border: '1px solid rgba(255,255,255,0.12)',
+            color: '#e6eef8', borderRadius: '999px', padding: '4px 10px',
+            cursor: 'pointer', fontSize: '11px', letterSpacing: '0.4px'
+        };
+
+        const playBtn = document.createElement('button');
+        playBtn.textContent = 'Pause';
+        Object.assign(playBtn.style, btnStyle);
+        playBtn.onclick = () => {
+            this.audioAnalyser.togglePlayPause();
+            this._refreshControls();
+        };
+
+        const trackLabel = document.createElement('span');
+        Object.assign(trackLabel.style, {
+            maxWidth: '140px', overflow: 'hidden', textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap', color: '#9fb4cf', fontSize: '11px'
+        });
+
+        const scrub = document.createElement('input');
+        scrub.type = 'range';
+        scrub.min = '0';
+        scrub.max = '1000';
+        scrub.value = '0';
+        Object.assign(scrub.style, { width: '130px', accentColor: '#7fb5ff', cursor: 'pointer' });
+        scrub.oninput = () => this.audioAnalyser.seek(Number(scrub.value) / 1000);
+
+        const timeLabel = document.createElement('span');
+        Object.assign(timeLabel.style, { fontFamily: 'monospace', fontSize: '11px', color: '#8fa6c2', minWidth: '72px', textAlign: 'center' });
+
+        const vol = document.createElement('input');
+        vol.type = 'range';
+        vol.min = '0';
+        vol.max = '100';
+        vol.value = '90';
+        vol.title = 'Volume';
+        Object.assign(vol.style, { width: '64px', accentColor: '#7fb5ff', cursor: 'pointer' });
+        vol.oninput = () => this.audioAnalyser.setVolume(Number(vol.value) / 100);
+
+        const fileInput = document.createElement('input');
+        fileInput.type = 'file';
+        fileInput.accept = 'audio/*';
+        fileInput.style.display = 'none';
+        fileInput.onchange = async () => {
+            const file = fileInput.files?.[0];
+            if (!file) return;
+            await this._loadDroppedFile(file);
+            fileInput.value = '';
+        };
+
+        const fileBtn = document.createElement('button');
+        fileBtn.textContent = 'File';
+        Object.assign(fileBtn.style, btnStyle);
+        fileBtn.onclick = () => fileInput.click();
+
+        const micBtn = document.createElement('button');
+        micBtn.textContent = 'Mic';
+        Object.assign(micBtn.style, btnStyle);
+        micBtn.onclick = async () => {
+            try {
+                await this.audioAnalyser.useMic();
+                this._dismissStartOverlay();
+                this._showBar();
+                this._refreshControls();
+            } catch (err) {
+                console.warn('[SmartAudio] Mic failed:', err);
+                micBtn.textContent = 'No Mic';
+                setTimeout(() => { micBtn.textContent = 'Mic'; }, 1800);
+            }
+        };
+
+        const hudBtn = document.createElement('button');
+        hudBtn.textContent = 'HUD';
+        Object.assign(hudBtn.style, btnStyle);
+        hudBtn.onclick = () => this._toggleHud();
+
+        bar.append(playBtn, trackLabel, scrub, timeLabel, vol, fileBtn, micBtn, hudBtn, fileInput);
+        document.body.appendChild(bar);
+
+        // Fade controls in on pointer activity, auto-hide after 2.6s
+        this._barHideTimer = null;
+        this._showBar = () => {
+            if (!this.audioAnalyser.isInitialized) return;
+            bar.style.opacity = '1';
+            bar.style.pointerEvents = 'auto';
+            clearTimeout(this._barHideTimer);
+            this._barHideTimer = setTimeout(() => {
+                if (!bar.matches(':hover')) {
+                    bar.style.opacity = '0';
+                    bar.style.pointerEvents = 'none';
+                }
+            }, 2600);
+        };
+        window.addEventListener('pointermove', this._showBar);
+
+        return { bar, playBtn, trackLabel, scrub, timeLabel, micBtn };
+    }
+
+    _refreshControls() {
+        const st = this.audioAnalyser.getPlaybackState();
+        const ui = this._controlsUI;
+        ui.trackLabel.textContent = st.trackName;
+        ui.playBtn.textContent = st.playing ? 'Pause' : 'Play';
+        ui.playBtn.style.display = st.mode === 'mic' ? 'none' : 'inline-block';
+        ui.scrub.style.display = st.mode === 'mic' ? 'none' : 'inline-block';
+        ui.timeLabel.style.display = st.mode === 'mic' ? 'none' : 'inline-block';
+        ui.micBtn.style.borderColor = st.mode === 'mic' ? 'rgba(127,181,255,0.8)' : 'rgba(255,255,255,0.12)';
+
+        if (st.mode === 'file' && st.duration > 0) {
+            if (document.activeElement !== ui.scrub) {
+                ui.scrub.value = String(Math.round((st.currentTime / st.duration) * 1000));
+            }
+            const fmt = (sec) => {
+                const m = Math.floor(sec / 60);
+                const s = Math.floor(sec % 60).toString().padStart(2, '0');
+                return `${m}:${s}`;
+            };
+            ui.timeLabel.textContent = `${fmt(st.currentTime)}/${fmt(st.duration)}`;
+        }
+    }
+
+    _createDropOverlay() {
+        const el = document.createElement('div');
+        Object.assign(el.style, {
+            position: 'fixed', inset: '0', display: 'none',
+            alignItems: 'center', justifyContent: 'center',
+            background: 'rgba(8, 14, 24, 0.72)', border: '2px dashed rgba(127,181,255,0.55)',
+            color: '#d8e8ff', fontFamily: 'system-ui, sans-serif', fontSize: '20px',
+            letterSpacing: '2px', zIndex: '9998', pointerEvents: 'none', backdropFilter: 'blur(6px)'
+        });
+        el.textContent = 'Drop Audio File (.mp3 / .wav / .ogg / .flac)';
+        document.body.appendChild(el);
+        return el;
+    }
+
+    _setupDragDrop() {
+        let depth = 0;
+        window.addEventListener('dragenter', (e) => {
+            e.preventDefault();
+            depth++;
+            this._dropOverlay.style.display = 'flex';
+        });
+        window.addEventListener('dragover', (e) => e.preventDefault());
+        window.addEventListener('dragleave', (e) => {
+            e.preventDefault();
+            depth = Math.max(0, depth - 1);
+            if (depth === 0) this._dropOverlay.style.display = 'none';
+        });
+        window.addEventListener('drop', async (e) => {
+            e.preventDefault();
+            depth = 0;
+            this._dropOverlay.style.display = 'none';
+            const file = e.dataTransfer?.files?.[0];
+            if (file && (file.type.startsWith('audio/') || /\.(mp3|wav|ogg|flac|m4a)$/i.test(file.name))) {
+                await this._loadDroppedFile(file);
+            }
+        });
+    }
+
+    async _loadDroppedFile(file) {
+        try {
+            await this.audioAnalyser.loadFile(file);
+            this._dismissStartOverlay();
+            this._showBar();
+            this._refreshControls();
+        } catch (err) {
+            console.error('[SmartAudio] Failed to load dropped file:', err);
+        }
+    }
+
+    _dismissStartOverlay() {
+        if (this._startOverlay) {
+            this._startOverlay.remove();
+            this._startOverlay = null;
+        }
     }
 
     _createStartOverlay() {
         const overlay = document.createElement('div');
         Object.assign(overlay.style, {
             position: 'absolute', top: '0', left: '0', width: '100%', height: '100%',
-            backgroundColor: 'rgba(0, 0, 0, 0.8)', color: 'white',
-            display: 'flex', alignItems: 'center', justifyContent: 'center',
-            fontFamily: 'sans-serif', fontSize: '24px', cursor: 'pointer', zIndex: '9999',
-            textTransform: 'uppercase', letterSpacing: '4px'
+            backgroundColor: 'rgba(0, 0, 0, 0.36)', color: 'white',
+            display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
+            gap: '12px', fontFamily: 'sans-serif', cursor: 'pointer', zIndex: '9999',
+            textTransform: 'uppercase', letterSpacing: '4px', fontSize: '18px'
         });
-        overlay.innerText = 'Click to Start Simulation';
+        const title = document.createElement('div');
+        title.textContent = 'Click to Start Simulation';
+        const hint = document.createElement('div');
+        hint.textContent = 'or drop any audio file  •  press A for live meter';
+        Object.assign(hint.style, { fontSize: '11px', letterSpacing: '2px', opacity: '0.68' });
+        overlay.append(title, hint);
         document.body.appendChild(overlay);
 
         overlay.addEventListener('click', async () => {
-            overlay.innerText = 'Loading Audio...';
+            title.textContent = 'Loading Audio...';
             try {
-                // Ensure AudioContext is resumed (some browsers suspend it until user interaction)
-                if (this.audioAnalyser.context && this.audioAnalyser.context.state === 'suspended') {
-                    await this.audioAnalyser.context.resume();
-                }
-                // Try MP3 first, then OGG fallback
                 const baseUrl = `${window.location.origin}`;
                 const attempts = ['song.mp3', 'song.ogg'];
                 let lastError = null;
                 for (const file of attempts) {
                     try {
-                        await this.audioAnalyser.init(`${baseUrl}/${file}`);
-                        overlay.remove();
-                        return; // success
+                        await this.audioAnalyser.init(`${baseUrl}/${file}`, file);
+                        this._dismissStartOverlay();
+                        this._showBar();
+                        return;
                     } catch (e) {
                         console.warn(`[AudioAnalyser] Failed to init with ${file}:`, e);
                         lastError = e;
@@ -212,8 +396,9 @@ export default class Engine {
                 throw lastError || new Error('All audio init attempts failed');
             } catch (err) {
                 console.error('Audio initialization error (final):', err);
-                overlay.innerText = 'Audio Failed. Check console.';
+                title.textContent = 'Audio Failed. Check console.';
             }
         });
+        return overlay;
     }
 }

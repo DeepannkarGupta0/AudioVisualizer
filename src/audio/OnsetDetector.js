@@ -1,145 +1,130 @@
 /**
- * OnsetDetector — Stateful spectral-flux onset detection.
+ * OnsetDetector — Stateful spectral-flux onset detection + live band envelopes.
  *
- * Receives a frame of Meyda features and determines whether a bass, mid, or
- * treble onset occurred this frame. All the "magic numbers" that were previously
- * scattered across AudioAnalyser are consolidated here.
- *
- * Algorithm:
- *   1. For each frequency sub-band, compute a per-band spectral flux from the
- *      raw amplitudeSpectrum provided by Meyda.
- *   2. Maintain a rolling median window (~0.5 s) for each band's flux history.
- *      The median acts as an adaptive threshold that self-calibrates to the
- *      song's dynamic range — no manual noise-floor tuning needed.
- *   3. An onset fires when the current band flux exceeds:
- *        median * multiplier + absolute_floor
- *      AND the band cooldown has expired.
- *
- * Each frame call returns an OnsetResult:
- *   { bass: bool, mid: bool, treble: bool,
- *     strength: { bass, mid, treble },
- *     ambientRms: number }
+ * Uses a power-shaped normalized level + higher noise gate so compressed pop/EDM
+ * tracks still breathe cleanly between quiet pools and explosive bass drops.
  */
 export default class OnsetDetector {
     /**
-     * @param {number} sampleRate   AudioContext sampleRate (typically 44100 or 48000)
-     * @param {number} bufferSize   Meyda buffer size (should match the analyser's bufferSize)
+     * @param {number} [sampleRate=44100]  AudioContext sampleRate
+     * @param {number} [bufferSize=1024]   Meyda FFT buffer size
      */
-    constructor(sampleRate = 44100, bufferSize = 512) {
-        this.sampleRate  = sampleRate;
-        this.bufferSize  = bufferSize;
+    constructor(sampleRate = 44100, bufferSize = 1024) {
+        this.sampleRate = sampleRate;
+        this.bufferSize = bufferSize;
 
-        // Number of FFT bins in the amplitude spectrum = bufferSize / 2
         const bins = bufferSize / 2;
-
-        // ── Frequency band bin boundaries ─────────────────────────────────────
-        // Meyda amplitudeSpectrum: bin k ≈ k * sampleRate / bufferSize Hz
         this._hzPerBin = sampleRate / bufferSize;
 
-        // Bass:   20 – 250 Hz
-        // Mid:   250 – 4000 Hz
-        // Treble: 4000 – 20000 Hz (capped at nyquist)
+        // Skip bin 0 (DC offset) so low-end detection is pure sub/kick energy.
         this._bands = {
             bass: {
-                minBin: this._hzToBin(20),
-                maxBin: this._hzToBin(250),
-                cooldown:     0,
-                cooldownTime: 0.18,   // seconds — minimum gap between bass onsets
-                multiplier:   1.5,    // how many times above the median to trigger
-                absFloor:     0.0005, // absolute minimum flux to prevent silent-room hits
-                prevAmp: null,        // previous frame amplitude slice for flux computation
-                history: [],          // rolling median window
-                windowSize: 43        // ~0.5 s at 512/44100 ≈ 11.6 ms per frame
+                minBin: Math.max(1, this._hzToBin(32)),
+                maxBin: Math.max(2, this._hzToBin(200)),
+                cooldown: 0,
+                cooldownTime: 0.24,
+                multiplier: 2.15,
+                absFloor: 0.45,
+                prevAmp: null,
+                history: [],
+                windowSize: 43,
+                peakEnv: 1.0,
+                rawEnergy: 0
             },
             mid: {
-                minBin: this._hzToBin(250),
-                maxBin: this._hzToBin(4000),
-                cooldown:     0,
-                cooldownTime: 0.08,
-                multiplier:   1.4,
-                absFloor:     0.0003,
+                minBin: Math.max(1, this._hzToBin(240)),
+                maxBin: Math.min(bins - 1, this._hzToBin(3200)),
+                cooldown: 0,
+                cooldownTime: 0.09,
+                multiplier: 1.45,
+                absFloor: 0.14,
                 prevAmp: null,
                 history: [],
-                windowSize: 43
+                windowSize: 43,
+                peakEnv: 1.0,
+                rawEnergy: 0
             },
             treble: {
-                minBin: this._hzToBin(4000),
-                maxBin: Math.min(this._hzToBin(20000), bins - 1),
-                cooldown:     0,
-                cooldownTime: 0.04,
-                multiplier:   1.35,
-                absFloor:     0.0002,
+                minBin: Math.max(1, this._hzToBin(3600)),
+                maxBin: Math.min(bins - 1, this._hzToBin(16000)),
+                cooldown: 0,
+                cooldownTime: 0.05,
+                multiplier: 1.4,
+                absFloor: 0.09,
                 prevAmp: null,
                 history: [],
-                windowSize: 43
+                windowSize: 43,
+                peakEnv: 1.0,
+                rawEnergy: 0
             }
         };
+
+        this._rmsPeak = 0.08;
     }
 
-    // ── Public API ─────────────────────────────────────────────────────────────
-
-    /**
-     * Process one frame of Meyda features.
-     *
-     * @param {Object} features   The raw Meyda features object for this frame.
-     *   - features.amplitudeSpectrum {Float32Array} — raw spectral magnitudes
-     *   - features.rms               {number}        — overall signal loudness (0–1)
-     *   - features.energy            {number}        — total signal power
-     * @param {number} dt   Delta time in seconds (Engine tick dt, used for cooldown)
-     * @returns {{ bass: boolean, mid: boolean, treble: boolean,
-     *             strength: { bass: number, mid: number, treble: number },
-     *             ambientRms: number }}
-     */
     update(features, dt) {
         const amp = features.amplitudeSpectrum;
         const rms = features.rms ?? 0;
 
+        this._rmsPeak = Math.max(0.05, Math.max(rms, this._rmsPeak * (1 - Math.min(1, dt * 0.25))));
+        const rawRms = Math.min(1, Math.max(0, (rms / this._rmsPeak - 0.08) / 0.92));
+        const normRms = Math.pow(rawRms, 1.25);
+
         const result = {
-            bass:   false,
-            mid:    false,
+            bass: false,
+            mid: false,
             treble: false,
             strength: { bass: 0, mid: 0, treble: 0 },
-            ambientRms: rms
+            levels: { bass: 0, mid: 0, treble: 0 },
+            ambientRms: normRms
         };
 
+        if (!amp || amp.length === 0) return result;
+
         for (const [name, band] of Object.entries(this._bands)) {
-            // ── 1. Tick cooldown ─────────────────────────────────────────────
             if (band.cooldown > 0) band.cooldown = Math.max(0, band.cooldown - dt);
 
-            // ── 2. Compute half-wave rectified spectral flux for this band ───
-            // Flux = sum of positive differences between current and previous spectrum.
-            // Only counting *increases* makes it transient-sensitive rather than loudness-sensitive.
+            let sum = 0;
+            let count = 0;
+            for (let i = band.minBin; i <= band.maxBin && i < amp.length; i++) {
+                sum += amp[i];
+                count++;
+            }
+            const meanMag = count > 0 ? sum / count : 0;
+            band.rawEnergy = meanMag;
+
+            const minPeak = name === 'bass' ? 0.9 : name === 'mid' ? 0.4 : 0.14;
+            band.peakEnv = Math.max(minPeak, Math.max(meanMag, band.peakEnv * (1 - Math.min(1, dt * 0.20))));
+
+            // Higher noise gate + contrast exponent keeps quiet gaps glossy & calm
+            const noiseGate = name === 'bass' ? 0.18 : name === 'mid' ? 0.14 : 0.10;
+            const linear = Math.min(1.0, Math.max(0.0, (meanMag / band.peakEnv - noiseGate) / (1.0 - noiseGate)));
+            result.levels[name] = Math.pow(linear, name === 'bass' ? 1.35 : 1.2);
+
             const flux = this._bandFlux(amp, band);
 
-            // On the very first frame there's no previous spectrum — skip onset check.
             if (band.prevAmp === null) {
                 this._storePrevAmp(amp, band);
                 continue;
             }
 
-            // ── 3. Update rolling history & compute adaptive threshold ───────
+            const threshold = (band.history.length > 0 ? this._median(band.history) : 0) * band.multiplier + band.absFloor;
             band.history.push(flux);
             if (band.history.length > band.windowSize) band.history.shift();
 
-            const threshold = this._median(band.history) * band.multiplier + band.absFloor;
-
-            // ── 4. Onset check ────────────────────────────────────────────────
             if (flux > threshold && band.cooldown === 0) {
-                // Normalise flux into a 0–1 strength value, clamped to [0.3, 1.5]
-                const raw = Math.min(1.5, Math.max(0.3, (flux / threshold - 1.0) * 1.2 + 0.5));
+                const raw = Math.min(1.4, Math.max(0.3, (flux / threshold - 1.0) * 1.05 + 0.45));
                 result[name] = true;
                 result.strength[name] = raw;
                 band.cooldown = band.cooldownTime;
             }
 
-            // ── 5. Store spectrum for next frame ─────────────────────────────
             this._storePrevAmp(amp, band);
         }
 
         return result;
     }
 
-    /** Expose internal state for the SimulationDebugger / future debug overlay. */
     getDebugInfo() {
         const out = {};
         for (const [name, band] of Object.entries(this._bands)) {
@@ -149,6 +134,8 @@ export default class OnsetDetector {
                 threshold: history.length
                     ? this._median(history) * band.multiplier + band.absFloor
                     : band.absFloor,
+                level: band.rawEnergy,
+                peak: band.peakEnv,
                 cooldown: band.cooldown,
                 historyLength: history.length
             };
@@ -156,17 +143,10 @@ export default class OnsetDetector {
         return out;
     }
 
-    // ── Private helpers ────────────────────────────────────────────────────────
-
-    /** Convert Hz to the nearest FFT bin index. */
     _hzToBin(hz) {
         return Math.round(hz / this._hzPerBin);
     }
 
-    /**
-     * Half-wave rectified spectral flux for a frequency sub-band.
-     * Only counts spectral *increases* (positive differences).
-     */
     _bandFlux(amp, band) {
         let flux = 0;
         const prev = band.prevAmp;
@@ -178,7 +158,6 @@ export default class OnsetDetector {
         return flux;
     }
 
-    /** Store a copy of the current amplitude slice for the next frame's flux computation. */
     _storePrevAmp(amp, band) {
         const len = band.maxBin - band.minBin + 1;
         if (!band.prevAmp || band.prevAmp.length !== len) {
@@ -189,7 +168,6 @@ export default class OnsetDetector {
         }
     }
 
-    /** Compute the median of a numeric array without mutating it. */
     _median(arr) {
         if (arr.length === 0) return 0;
         const sorted = arr.slice().sort((a, b) => a - b);

@@ -2,25 +2,15 @@ import Meyda from 'meyda';
 import OnsetDetector from './OnsetDetector.js';
 
 /**
- * SmartAudioAnalyser — Meyda-powered audio analysis and beat detection.
+ * SmartAudioAnalyser — Dual-path low-latency audio analyzer supporting:
+ *   - Default track playback (song.mp3 / song.ogg)
+ *   - Drag-and-drop or picked local audio files (.mp3, .wav, .ogg, .flac, .m4a)
+ *   - Live microphone input (getUserMedia, routed with zero speaker feedback)
  *
- * Replaces the old two-envelope AudioAnalyser with a spectral-flux approach
- * that is robust across all genres and dynamic ranges. Uses Meyda to extract
- * per-frame audio features (spectralFlux, amplitudeSpectrum, rms) and passes
- * them to OnsetDetector, which runs the onset logic.
- *
- * Public API is identical to the old AudioAnalyser so Engine.js requires
- * only a two-line import change.
- *
- * Architecture:
- *   Meyda callback (every ~11ms on audio thread schedule)
- *     → stores latest features in this._latestFeatures
- *   Engine.tick() calls this.update(dt)
- *     → reads this._latestFeatures
- *     → passes to OnsetDetector.update()
- *     → calls BehaviourEngine trigger methods with the result
- *
- * This decoupling means Meyda's callback schedule never fights the render loop.
+ * Signal graph:
+ *   source -> coilFilter (lowpass 180Hz) -> coilAnalyser (fftSize 1024) [read every frame]
+ *          -> meydaAnalyser (1024-FFT queued frames)                    [mid/treble + onsets]
+ *          -> gainNode -> destination                                  [file/URL modes only]
  */
 export default class SmartAudioAnalyser {
     /**
@@ -28,169 +18,316 @@ export default class SmartAudioAnalyser {
      */
     constructor(behaviourEngine) {
         this.behaviourEngine = behaviourEngine;
-        this.isInitialized   = false;
+        this.isInitialized = false;
+        this.mode = 'none'; // 'none' | 'file' | 'mic'
+        this.trackName = 'No track';
 
-        // Meyda configuration
-        this._bufferSize = 512;       // ~11ms latency at 44.1kHz — ideal for real-time visuals
+        this._bufferSize = 1024;
         this._meydaAnalyser = null;
 
-        // The latest Meyda features — written by the Meyda callback, read by update()
+        this.context = null;
+        this.audioElement = null;
+        this.source = null;
+        this._micStream = null;
+        this._objectUrl = null;
+        this._gainNode = null;
+        this._volume = 0.9;
+
+        this._coilFilter = null;
+        this._coilAnalyser = null;
+        this._coilTimeBuf = null;
+        this._coilPeak = 0.14;
+
+        this._featureQueue = [];
+        this._maxQueueSize = 8;
         this._latestFeatures = null;
 
-        // OnsetDetector — created after we know the sampleRate from AudioContext
         this._onsetDetector = null;
-
-        // Ambient energy smoother (low-pass) — same concept as before but now driven by RMS
         this._ambientEnergy = 0;
-
-        // Debug frame counter
         this._frameCount = 0;
-
-        // Silence detection
         this._silenceTimer = 0;
+
+        this._levels = { bass: 0, mid: 0, treble: 0 };
+        this.lastCoilBass = 0;
+        this.lastAudioTime = 0;
     }
 
-    // ── Initialization ─────────────────────────────────────────────────────────
-
-    /**
-     * Must be called from a user interaction event (e.g. click).
-     * API identical to old AudioAnalyser.init().
-     * @param {string} audioUrl
-     */
-    async init(audioUrl) {
-        if (this.isInitialized) return;
-
-        const resolvedUrl = new URL(audioUrl, window.location.href).href;
-        console.log('[SmartAudio] Initializing with URL:', resolvedUrl);
-
-        const AudioContext = window.AudioContext || window.webkitAudioContext;
-        this.context = new AudioContext();
-
+    async _ensureContext() {
+        if (!this.context) {
+            const AudioContext = window.AudioContext || window.webkitAudioContext;
+            this.context = new AudioContext();
+        }
         if (this.context.state === 'suspended') {
             await this.context.resume();
         }
+        if (!this._gainNode) {
+            this._gainNode = this.context.createGain();
+            this._gainNode.gain.value = this._volume;
+            this._gainNode.connect(this.context.destination);
+        }
+        if (!this._coilFilter) {
+            this._coilFilter = this.context.createBiquadFilter();
+            this._coilFilter.type = 'lowpass';
+            this._coilFilter.frequency.value = 180;
+            this._coilFilter.Q.value = 0.9;
 
-        // ── Audio element ──────────────────────────────────────────────────────
-        this.audioElement = new Audio();
-        this.audioElement.crossOrigin = 'anonymous';
-        this.audioElement.src = resolvedUrl;
-        this.audioElement.loop = true;
+            this._coilAnalyser = this.context.createAnalyser();
+            this._coilAnalyser.fftSize = 1024;
+            this._coilAnalyser.smoothingTimeConstant = 0.0;
+            this._coilTimeBuf = new Float32Array(this._coilAnalyser.fftSize);
+            this._coilFilter.connect(this._coilAnalyser);
+        }
+        if (!this._onsetDetector) {
+            this._onsetDetector = new OnsetDetector(this.context.sampleRate, this._bufferSize);
+        }
+    }
 
-        this.audioElement.addEventListener('canplaythrough', () => {
-            console.log('[SmartAudio] canplaythrough — audio buffered.');
-        });
-        this.audioElement.addEventListener('error', (e) => {
-            console.error('[SmartAudio] Audio load error:', e);
-        });
+    _teardownActiveSource() {
+        if (this._meydaAnalyser) {
+            try { this._meydaAnalyser.stop(); } catch { /* ignore */ }
+            this._meydaAnalyser = null;
+        }
+        if (this.source) {
+            try { this.source.disconnect(); } catch { /* ignore */ }
+            this.source = null;
+        }
+        if (this.audioElement) {
+            try { this.audioElement.pause(); } catch { /* ignore */ }
+            this.audioElement.src = '';
+            this.audioElement = null;
+        }
+        if (this._micStream) {
+            this._micStream.getTracks().forEach((t) => t.stop());
+            this._micStream = null;
+        }
+        if (this._objectUrl) {
+            URL.revokeObjectURL(this._objectUrl);
+            this._objectUrl = null;
+        }
+        this._featureQueue.length = 0;
+        this._latestFeatures = null;
+        this._levels = { bass: 0, mid: 0, treble: 0 };
+        this._coilPeak = 0.14;
+        this.lastCoilBass = 0;
+        this.lastAudioTime = 0;
+    }
 
-        // ── Audio graph ────────────────────────────────────────────────────────
-        this.source = this.context.createMediaElementSource(this.audioElement);
-        this.source.connect(this.context.destination);
+    _attachAnalysisGraph(source, routeToSpeakers) {
+        this.source = source;
+        if (routeToSpeakers && this._gainNode) {
+            source.connect(this._gainNode);
+        }
+        source.connect(this._coilFilter);
 
-        // ── OnsetDetector ──────────────────────────────────────────────────────
-        this._onsetDetector = new OnsetDetector(this.context.sampleRate, this._bufferSize);
-
-        // ── Meyda Analyser ─────────────────────────────────────────────────────
-        // Features requested each frame. Keep this list minimal for performance.
-        //   amplitudeSpectrum — raw magnitudes; OnsetDetector computes per-band flux from this
-        //   rms               — overall loudness; drives ambient energy (fluid "breathing")
-        //   energy            — used for silence detection
         this._meydaAnalyser = Meyda.createMeydaAnalyzer({
             audioContext: this.context,
-            source: this.source,
+            source,
             bufferSize: this._bufferSize,
             featureExtractors: ['amplitudeSpectrum', 'rms', 'energy'],
             callback: (features) => {
-                // This fires on Meyda's own schedule (~11ms).
-                // We only store the result — actual onset logic runs in update().
-                this._latestFeatures = features;
+                const snapshot = {
+                    amplitudeSpectrum: features.amplitudeSpectrum
+                        ? new Float32Array(features.amplitudeSpectrum)
+                        : null,
+                    rms: features.rms ?? 0,
+                    energy: features.energy ?? 0
+                };
+                this._latestFeatures = snapshot;
+                this._featureQueue.push(snapshot);
+                if (this._featureQueue.length > this._maxQueueSize) {
+                    this._featureQueue.shift();
+                }
             }
         });
-
         this._meydaAnalyser.start();
-
-        // ── Start playback ─────────────────────────────────────────────────────
-        try {
-            await this.audioElement.play();
-            console.log('[SmartAudio] Playback started. SampleRate:', this.context.sampleRate);
-        } catch (err) {
-            console.error('[SmartAudio] play() failed, retrying after context resume:', err);
-            await this.context.resume();
-            await this.audioElement.play();
-        }
-
         this.isInitialized = true;
-        console.log('[SmartAudio] Initialized. BufferSize:', this._bufferSize,
-                    '→ ~', ((this._bufferSize / this.context.sampleRate) * 1000).toFixed(1), 'ms per Meyda frame');
     }
 
-    // ── Per-frame Update ───────────────────────────────────────────────────────
+    async init(audioUrl, label = null) {
+        await this._ensureContext();
+        this._teardownActiveSource();
 
-    /**
-     * Called every Engine.tick(). Consumes the latest Meyda features and
-     * forwards onset results to the BehaviourEngine.
-     *
-     * API identical to old AudioAnalyser.update(dt).
-     * @param {number} dt  Delta time in seconds
-     */
+        const resolvedUrl = new URL(audioUrl, window.location.href).href;
+        const audio = new Audio();
+        audio.crossOrigin = 'anonymous';
+        audio.src = resolvedUrl;
+        audio.loop = true;
+
+        const mediaSrc = this.context.createMediaElementSource(audio);
+        this.audioElement = audio;
+        this.mode = 'file';
+        this.trackName = label || resolvedUrl.split('/').pop() || 'Audio';
+        this._attachAnalysisGraph(mediaSrc, true);
+
+        try {
+            await audio.play();
+        } catch (err) {
+            await this.context.resume();
+            await audio.play();
+        }
+        console.log('[SmartAudio] Playing URL:', this.trackName);
+    }
+
+    async loadFile(file) {
+        await this._ensureContext();
+        this._teardownActiveSource();
+
+        const url = URL.createObjectURL(file);
+        this._objectUrl = url;
+
+        const audio = new Audio();
+        audio.src = url;
+        audio.loop = true;
+
+        const mediaSrc = this.context.createMediaElementSource(audio);
+        this.audioElement = audio;
+        this.mode = 'file';
+        this.trackName = file.name;
+        this._attachAnalysisGraph(mediaSrc, true);
+
+        await audio.play();
+        console.log('[SmartAudio] Playing local file:', file.name);
+    }
+
+    async useMic() {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            throw new Error('Microphone API unavailable in this browser context.');
+        }
+        await this._ensureContext();
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        this._teardownActiveSource();
+        this._micStream = stream;
+
+        const micSrc = this.context.createMediaStreamSource(stream);
+        this.mode = 'mic';
+        this.trackName = 'Live Microphone';
+        // Never route mic straight to speakers (prevents feedback howl)
+        this._attachAnalysisGraph(micSrc, false);
+        console.log('[SmartAudio] Live microphone active.');
+    }
+
+    togglePlayPause() {
+        if (this.mode !== 'file' || !this.audioElement) return false;
+        if (this.audioElement.paused) {
+            this.context?.resume?.();
+            this.audioElement.play().catch(() => {});
+            return true;
+        }
+        this.audioElement.pause();
+        return false;
+    }
+
+    seek(fraction) {
+        if (this.mode !== 'file' || !this.audioElement || !Number.isFinite(this.audioElement.duration)) return;
+        const f = Math.max(0, Math.min(1, fraction));
+        this.audioElement.currentTime = f * this.audioElement.duration;
+    }
+
+    setVolume(v) {
+        this._volume = Math.max(0, Math.min(1, v));
+        if (this._gainNode) this._gainNode.gain.value = this._volume;
+    }
+
+    getPlaybackState() {
+        const audio = this.audioElement;
+        return {
+            mode: this.mode,
+            trackName: this.trackName,
+            playing: this.mode === 'mic' ? true : Boolean(audio && !audio.paused),
+            currentTime: audio ? audio.currentTime : 0,
+            duration: audio && Number.isFinite(audio.duration) ? audio.duration : 0,
+            volume: this._volume
+        };
+    }
+
+    _readCoilCurrent(dt) {
+        if (!this._coilAnalyser || !this._coilTimeBuf) return 0;
+        this._coilAnalyser.getFloatTimeDomainData(this._coilTimeBuf);
+
+        let sumSq = 0;
+        const n = this._coilTimeBuf.length;
+        for (let i = 0; i < n; i++) {
+            const v = this._coilTimeBuf[i];
+            sumSq += v * v;
+        }
+        const rms = Math.sqrt(sumSq / n);
+
+        // Adaptive peak envelope (~5s slow falloff) with strict silence gate for crisp beat gaps
+        this._coilPeak = Math.max(0.10, Math.max(rms, this._coilPeak * (1 - Math.min(1, dt * 0.20))));
+        const gate = 0.22;
+        const norm = Math.min(1.0, Math.max(0.0, (rms / this._coilPeak - gate) / (1.0 - gate)));
+        return Math.pow(norm, 1.3);
+    }
+
     update(dt) {
-        if (!this.isInitialized || !this._latestFeatures) return;
+        if (!this.isInitialized || !this._onsetDetector) return;
 
-        const features = this._latestFeatures;
         this._frameCount++;
 
-        // ── 1. Run onset detection ─────────────────────────────────────────────
-        const onset = this._onsetDetector.update(features, dt);
+        const paused = this.mode === 'file' && this.audioElement && this.audioElement.paused;
+        const liveCoilBass = paused ? 0 : this._readCoilCurrent(dt);
+        this.lastCoilBass = liveCoilBass;
+        this.lastAudioTime = this.audioElement ? this.audioElement.currentTime : 0;
 
-        // ── 2. Forward onsets to BehaviourEngine ──────────────────────────────
-        if (onset.bass)   this.behaviourEngine.triggerBass(onset.strength.bass);
-        if (onset.mid)    this.behaviourEngine.triggerMid(onset.strength.mid);
-        if (onset.treble) this.behaviourEngine.triggerTreble(onset.strength.treble);
+        if (this._featureQueue.length > 0) {
+            const perFrameDt = dt / this._featureQueue.length;
+            let bassHit = 0;
+            let midHit = 0;
+            let trebleHit = 0;
+            let lastAmbient = this._ambientEnergy;
 
-        // ── 3. Ambient energy — smooth RMS to drive fluid breathing ───────────
-        // Meyda's RMS is already a clean per-frame value; we apply a gentle
-        // low-pass to prevent per-frame jitter from reaching the visual layer.
-        const smoothing = 0.88;
-        this._ambientEnergy = this._ambientEnergy * smoothing + onset.ambientRms * (1 - smoothing);
-        this.behaviourEngine.setAmbientEnergy(this._ambientEnergy);
+            while (this._featureQueue.length > 0) {
+                const features = this._featureQueue.shift();
+                const onset = this._onsetDetector.update(features, perFrameDt);
 
-        // ── 4. Silence detection ───────────────────────────────────────────────
-        const energy = features.energy ?? 0;
-        if (energy < 0.001) {
+                if (onset.bass) bassHit = Math.max(bassHit, onset.strength.bass);
+                if (onset.mid) midHit = Math.max(midHit, onset.strength.mid);
+                if (onset.treble) trebleHit = Math.max(trebleHit, onset.strength.treble);
+
+                this._levels = onset.levels;
+                lastAmbient = onset.ambientRms;
+            }
+
+            if (bassHit > 0) this.behaviourEngine.triggerBass(bassHit);
+            if (midHit > 0) this.behaviourEngine.triggerMid(midHit);
+            if (trebleHit > 0) this.behaviourEngine.triggerTreble(trebleHit);
+
+            const smooth = Math.min(1, dt * 8.0);
+            this._ambientEnergy += (lastAmbient - this._ambientEnergy) * smooth;
+        }
+
+        if (paused) {
+            this.behaviourEngine.setAudioLevels({ bass: 0, mid: 0, treble: 0, rms: 0 });
+            this.behaviourEngine.setAmbientEnergy(0);
+        } else {
+            this.behaviourEngine.setAudioLevels({
+                bass: liveCoilBass,
+                mid: this._levels.mid,
+                treble: this._levels.treble,
+                rms: this._ambientEnergy
+            });
+            this.behaviourEngine.setAmbientEnergy(this._ambientEnergy);
+        }
+
+        const energy = paused ? 0 : (this._latestFeatures?.energy ?? 0);
+        if (energy < 0.002 && liveCoilBass < 0.01) {
             this._silenceTimer += dt;
-            if (this._silenceTimer > 2.0) {
+            if (this._silenceTimer > 0.8) {
                 this.behaviourEngine.triggerSilence();
-                this._silenceTimer = 1.0; // re-trigger at ~1 Hz during sustained silence
+                this._silenceTimer = 0.4;
             }
         } else {
             this._silenceTimer = 0;
         }
-
-        // ── 5. Periodic debug log ──────────────────────────────────────────────
-        if (this._frameCount % 120 === 0 && this._onsetDetector) {
-            const dbg = this._onsetDetector.getDebugInfo();
-            console.log(
-                `[SmartAudio] bass flux=${dbg.bass.latestFlux.toFixed(4)} thr=${dbg.bass.threshold.toFixed(4)}` +
-                ` | mid flux=${dbg.mid.latestFlux.toFixed(4)} thr=${dbg.mid.threshold.toFixed(4)}` +
-                ` | treble flux=${dbg.treble.latestFlux.toFixed(4)} thr=${dbg.treble.threshold.toFixed(4)}` +
-                ` | rms=${onset.ambientRms.toFixed(4)}`
-            );
-        }
     }
 
-    // ── Debug / Inspection ─────────────────────────────────────────────────────
-
-    /**
-     * Expose current analysis state for the SimulationDebugger.
-     * Mirrors the old AudioAnalyser.getDebugInfo() shape where possible.
-     */
     getDebugInfo() {
         const onset = this._onsetDetector?.getDebugInfo() ?? {};
         return {
-            bass:   { energy: this._latestFeatures?.energy ?? 0, ...onset.bass },
-            mid:    { energy: this._latestFeatures?.energy ?? 0, ...onset.mid },
-            treble: { energy: this._latestFeatures?.energy ?? 0, ...onset.treble },
-            rms:    this._latestFeatures?.rms ?? 0,
+            bass: { energy: this._levels.bass, ...onset.bass },
+            mid: { energy: this._levels.mid, ...onset.mid },
+            treble: { energy: this._levels.treble, ...onset.treble },
+            rms: this._latestFeatures?.rms ?? 0,
             ambientEnergy: this._ambientEnergy
         };
     }
