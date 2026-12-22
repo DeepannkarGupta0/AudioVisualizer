@@ -139,13 +139,19 @@ export default class SpikeRenderer extends THREE.Mesh {
                     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.012;
                 }
 
+                // Analytic ray-sphere intersection: returns (tNear, tFar), tFar < 0 on miss
+                vec2 intersectSphere(vec3 ro, vec3 rd, vec3 center, float radius) {
+                    vec3 oc = ro - center;
+                    float b = dot(oc, rd);
+                    float c = dot(oc, oc) - radius * radius;
+                    float disc = b * b - c;
+                    if (disc < 0.0) return vec2(-1.0);
+                    float s = sqrt(disc);
+                    return vec2(-b - s, -b + s);
+                }
+
                 // ── Dynamic Swarm Ferrofluid SDF ───────────────────────────
                 float mapFluid(vec3 p) {
-                    // Tight dynamic bounding sphere early-out
-                    vec3 bc = vec3(uBodyShift.x, uBoundCenterY, uBodyShift.y);
-                    float dBound = length(p - bc) - uBoundRadius;
-                    if (dBound > 0.25) return dBound;
-
                     vec3 pb = p - vec3(uBodyShift.x, 0.0, uBodyShift.y);
 
                     // Subtle liquid skin micro-shimmer on treble
@@ -253,7 +259,7 @@ export default class SpikeRenderer extends THREE.Mesh {
                     return col;
                 }
 
-                vec3 shadeFluid(vec3 p, vec3 n, vec3 rd) {
+                vec3 shadeFluid(vec3 p, vec3 n, vec3 rd, bool useAO) {
                     vec3 v = -rd;
                     float ndv = clamp(dot(n, v), 0.0, 1.0);
                     float f0 = 0.055;
@@ -261,7 +267,7 @@ export default class SpikeRenderer extends THREE.Mesh {
 
                     vec3 r = reflect(rd, n);
                     vec3 env = studioEnv(r) * mix(0.22, 1.0, smoothstep(-0.35, 0.25, r.y));
-                    float ao = calcAO(p, n);
+                    float ao = useAO ? calcAO(p, n) : mix(0.42, 1.0, smoothstep(0.0, 0.25, p.y));
 
                     vec3 lKey = normalize(vec3(-0.35, 0.85, 0.4));
                     vec3 hKey = normalize(lKey + v);
@@ -281,23 +287,38 @@ export default class SpikeRenderer extends THREE.Mesh {
                 }
 
                 float traceFluid(vec3 ro, vec3 rd, float maxDist, int steps) {
-                    float t = 0.02;
-                    for (int i = 0; i < 96; i++) {
-                        if (i >= steps || t > maxDist) break;
+                    // Analytic bounding-sphere cull skips ~75% of screen pixels with ZERO march steps
+                    vec3 bc = vec3(uBodyShift.x, uBoundCenterY, uBodyShift.y);
+                    vec2 hit = intersectSphere(ro, rd, bc, uBoundRadius + 0.14);
+                    if (hit.y < 0.0) return -1.0;
+
+                    float t = max(0.02, hit.x);
+                    float tEnd = min(maxDist, hit.y);
+                    if (t > tEnd) return -1.0;
+
+                    for (int i = 0; i < 64; i++) {
+                        if (i >= steps || t > tEnd) break;
                         float d = mapFluid(ro + rd * t);
-                        if (d < 0.0014 * (1.0 + t * 0.12)) return t;
-                        t += d * 0.72;
+                        if (d < 0.0018 * (1.0 + t * 0.10)) return t;
+                        t += max(d * 0.80, 0.004);
                     }
                     return -1.0;
                 }
 
                 float traceGlassWall(vec3 ro, vec3 rd, float maxDist) {
-                    float t = 0.05;
-                    for (int i = 0; i < 44; i++) {
-                        if (t > maxDist) break;
+                    // Skip all glass marching for rays that miss the dish cylinder's bounding sphere
+                    vec2 hit = intersectSphere(ro, rd, vec3(0.0, 0.14, 0.0), DISH_OUTER_R + 0.28);
+                    if (hit.y < 0.0) return -1.0;
+
+                    float t = max(0.05, hit.x);
+                    float tEnd = min(maxDist, hit.y);
+                    if (t > tEnd) return -1.0;
+
+                    for (int i = 0; i < 28; i++) {
+                        if (t > tEnd) break;
                         float d = sdGlassWall(ro + rd * t);
-                        if (d < 0.002) return t;
-                        t += max(d * 0.9, 0.008);
+                        if (d < 0.0025) return t;
+                        t += max(d * 0.92, 0.012);
                     }
                     return -1.0;
                 }
@@ -346,7 +367,7 @@ export default class SpikeRenderer extends THREE.Mesh {
                     bool hitDishFloor = (tFloor > 0.0 && floorR <= DISH_OUTER_R);
 
                     float maxT = hitDishFloor ? tFloor + 0.02 : 16.0;
-                    float tFluid = traceFluid(ro, rd, maxT, 84);
+                    float tFluid = traceFluid(ro, rd, maxT, 58);
 
                     if (hitDishFloor && (tFluid < 0.0 || tFloor < tFluid)) {
                         vec3 nF = vec3(0.0, 1.0, 0.0);
@@ -370,11 +391,11 @@ export default class SpikeRenderer extends THREE.Mesh {
                         vec3 reflCol = studioEnv(reflDir) * 0.26 * shadow;
 
                         if (floorR < DISH_INNER_R) {
-                            float tRefl = traceFluid(floorHit + vec3(0.0, 0.004, 0.0), reflDir, 3.2, 28);
+                            float tRefl = traceFluid(floorHit + vec3(0.0, 0.004, 0.0), reflDir, 3.2, 20);
                             if (tRefl > 0.0) {
                                 vec3 rp = floorHit + vec3(0.0, 0.004, 0.0) + reflDir * tRefl;
                                 vec3 rn = calcFluidNormal(rp);
-                                vec3 fRefl = shadeFluid(rp, rn, reflDir);
+                                vec3 fRefl = shadeFluid(rp, rn, reflDir, false);
                                 reflCol = mix(reflCol, fRefl * 1.18, exp(-tRefl * 0.35));
                             }
                         }
@@ -385,7 +406,7 @@ export default class SpikeRenderer extends THREE.Mesh {
                     } else if (tFluid > 0.0) {
                         vec3 p = ro + rd * tFluid;
                         vec3 n = calcFluidNormal(p);
-                        col = shadeFluid(p, n, rd);
+                        col = shadeFluid(p, n, rd, true);
                     }
 
                     float tGlass = traceGlassWall(ro, rd, tFluid > 0.0 ? tFluid : (hitDishFloor ? tFloor + 0.5 : 14.0));
@@ -397,16 +418,16 @@ export default class SpikeRenderer extends THREE.Mesh {
                         float gFres = 0.08 + 0.88 * pow(1.0 - gndv, 3.2);
                         vec3 gEnv = studioEnv(reflect(rd, nView));
 
-                        // Real IOR optical refraction behind the glass wall (with subtle grazing chromatic edge!)
+                        // Real IOR optical refraction behind the glass wall (fast path: skips AO)
                         vec3 refrDir = refract(rd, nView, 1.0 / 1.48);
                         vec3 refrCol = col;
                         if (dot(refrDir, refrDir) > 0.01 && gp.y < DISH_HEIGHT - 0.01) {
                             vec3 refrOrigin = gp + refrDir * 0.075;
-                            float tBehind = traceFluid(refrOrigin, refrDir, 4.5, 24);
+                            float tBehind = traceFluid(refrOrigin, refrDir, 4.5, 16);
                             if (tBehind > 0.0) {
                                 vec3 bp = refrOrigin + refrDir * tBehind;
                                 vec3 bn = calcFluidNormal(bp);
-                                refrCol = shadeFluid(bp, bn, refrDir) * vec3(0.92, 0.96, 1.02);
+                                refrCol = shadeFluid(bp, bn, refrDir, false) * vec3(0.92, 0.96, 1.02);
                             }
                         }
 

@@ -21,7 +21,8 @@ export default class Engine {
 
         this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
         this.renderer.setSize(window.innerWidth, window.innerHeight);
-        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+        // Smart DPR cap prevents 4K/HiDPI raymarch stalls while staying crisp
+        this.renderer.setPixelRatio(this._computePixelRatio());
         this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
         container.appendChild(this.renderer.domElement);
 
@@ -97,6 +98,8 @@ export default class Engine {
         window.__ferroAudio = () => this.audioAnalyser.audioElement;
 
         this._lastTime = performance.now();
+        this._lastHudTime = 0;
+        this._lastCtrlTime = 0;
         this._getDelta = () => {
             const now = performance.now();
             const dt = Math.min((now - this._lastTime) / 1000, 0.05);
@@ -122,15 +125,28 @@ export default class Engine {
         this.spikeRenderer.render(this.camera, this.renderer, this.ferrofluidSim, audioState);
         this.renderer.render(this.scene, this.camera);
 
-        if (this._hudVisible) this._updateSyncHud(audioState);
-        if (this.audioAnalyser.isInitialized) this._refreshControls();
+        const now = performance.now();
+        if (this._hudVisible && now - this._lastHudTime >= 66) {
+            this._lastHudTime = now;
+            this._updateSyncHud(audioState);
+        }
+        if (this.audioAnalyser.isInitialized && now - this._lastCtrlTime >= 100) {
+            this._lastCtrlTime = now;
+            this._refreshControls();
+        }
+    }
+
+    _computePixelRatio() {
+        const px = window.innerWidth * window.innerHeight;
+        const maxDpr = px > 1.6e6 ? 1.0 : 1.25;
+        return Math.min(window.devicePixelRatio || 1, maxDpr);
     }
 
     onResize() {
         this.camera.aspect = window.innerWidth / window.innerHeight;
         this.camera.updateProjectionMatrix();
         this.renderer.setSize(window.innerWidth, window.innerHeight);
-        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+        this.renderer.setPixelRatio(this._computePixelRatio());
     }
 
     _toggleHud() {
