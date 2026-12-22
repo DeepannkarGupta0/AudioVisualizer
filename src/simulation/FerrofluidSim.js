@@ -129,29 +129,29 @@ export default class FerrofluidSim {
         const treble = audioState ? audioState.trebleDrive : 0;
         const sampleWaves = audioState && audioState.sampleWaves ? audioState.sampleWaves : () => 0;
 
-        // 1. Direct lock to coil current (no double-filtering delay)
+        // 1. Frame-rate-independent coil current tracking (exact exponential, never overshoots)
         this._prevCoilH = this.coilH;
         const coilRate = targetH > this.coilH ? 60.0 : 32.0;
-        this.coilH += (targetH - this.coilH) * Math.min(1.0, coilRate * safeDt);
+        const coilAlpha = 1.0 - Math.exp(-coilRate * safeDt);
+        this.coilH += (targetH - this.coilH) * coilAlpha;
         this.coilH = Math.max(0.0, Math.min(1.35, this.coilH));
 
         const H = this.coilH;
         const Hnorm = Math.min(1.0, H / (1.0 + H * 0.16));
         const coilSurge = (H - this._prevCoilH) / Math.max(safeDt, 1e-4);
 
-        // 2. Dual-magnet pole splitting on strong mids + gentle organic drift
+        // 2. Dual-magnet pole splitting on strong mids + gentle organic drift (substepped for stability)
         const goalPoleX = (Math.sin(this._time * 0.73) * 0.6 + Math.sin(this._time * 1.91) * 0.4) * 0.12 * mid;
         const goalPoleZ = (Math.cos(this._time * 0.61) * 0.6 + Math.cos(this._time * 1.57) * 0.4) * 0.12 * mid;
-        this.poleVelX += ((goalPoleX - this.poleX) * 18.0 - this.poleVelX * 6.5) * safeDt;
-        this.poleVelZ += ((goalPoleZ - this.poleZ) * 18.0 - this.poleVelZ * 6.5) * safeDt;
-        this.poleX += this.poleVelX * safeDt;
-        this.poleZ += this.poleVelZ * safeDt;
+        const poleAlpha = 1.0 - Math.exp(-10.0 * safeDt);
+        this.poleX += (goalPoleX - this.poleX) * poleAlpha;
+        this.poleZ += (goalPoleZ - this.poleZ) * poleAlpha;
 
         // Secondary magnet separates smoothly during strong mid+bass energy (or [M] bursts)
         this.splitAngle += safeDt * (0.28 + mid * 0.42);
         const splitTarget = Math.min(1.0, Math.max(0.0, (mid - 0.34) * 1.85) * Math.min(1.0, Hnorm * 1.8));
         const splitRate = splitTarget > this.splitAmount ? 4.5 : 3.2;
-        this.splitAmount += (splitTarget - this.splitAmount) * Math.min(1.0, splitRate * safeDt);
+        this.splitAmount += (splitTarget - this.splitAmount) * (1.0 - Math.exp(-splitRate * safeDt));
 
         const sep = this.splitAmount * 0.92;
         const sCos = Math.cos(this.splitAngle);
@@ -367,13 +367,14 @@ export default class FerrofluidSim {
                 : Math.min(1.15, Math.max(0.0, (0.38 + 0.72 * Hnorm) * (0.62 + 0.52 * fieldFalloff)));
 
             const eRate = targetE > s.energy ? 65.0 : 42.0;
-            s.energy += (targetE - s.energy) * Math.min(1.0, eRate * safeDt);
+            s.energy += (targetE - s.energy) * (1.0 - Math.exp(-eRate * safeDt));
 
             if ((s._retiring && s.energy < 0.08 && s.height < 0.065) || (Hnorm < 0.10 && s.height < 0.04)) {
                 s.active = false;
                 s._retiring = false;
                 s.energy = 0;
                 s.height = 0;
+                s.vh = 0;
                 s.rTip = 0;
                 continue;
             }
@@ -387,19 +388,23 @@ export default class FerrofluidSim {
                 ? 0.0
                 : Math.max(0.0, maxH * Math.min(1.22, s.energy * 0.96 + waveBoost * 0.20 + Math.max(0, trebJitter)));
 
-            // Critically damped electromagnet snap (~22ms response, zero sluggishness)
+            // Substepped critically damped spring (STABLE at ANY frame rate, even 10–20 fps!)
             const hStiff = 900.0;
             const hDamp = 58.0;
-            s.vh += ((targetHSpike - s.height) * hStiff - s.vh * hDamp) * safeDt;
-            s.height = Math.max(0.0, s.height + s.vh * safeDt);
+            const hSub = 4;
+            const hDt = safeDt / hSub;
+            for (let hs = 0; hs < hSub; hs++) {
+                s.vh += ((targetHSpike - s.height) * hStiff - s.vh * hDamp) * hDt;
+                s.vh = Math.max(-12.0, Math.min(12.0, s.vh));
+                s.height = Math.max(0.0, Math.min(1.28, s.height + s.vh * hDt));
+            }
 
-            // Viscous tip inertia: tip trails slightly behind horizontal spike velocity!
+            // Viscous tip inertia (exponentially stable at low FPS!)
             const lagGoalX = -s.vx * (0.14 + s.height * 0.24);
             const lagGoalZ = -s.vz * (0.14 + s.height * 0.24);
-            s.tipLagVx += ((lagGoalX - s.tipLagX) * 65.0 - s.tipLagVx * 10.5) * safeDt;
-            s.tipLagVz += ((lagGoalZ - s.tipLagZ) * 65.0 - s.tipLagVz * 10.5) * safeDt;
-            s.tipLagX += s.tipLagVx * safeDt;
-            s.tipLagZ += s.tipLagVz * safeDt;
+            const lagAlpha = 1.0 - Math.exp(-14.0 * safeDt);
+            s.tipLagX += (lagGoalX - s.tipLagX) * lagAlpha;
+            s.tipLagZ += (lagGoalZ - s.tipLagZ) * lagAlpha;
 
             // Clamp lag so thin tips never kink
             const lagMag = Math.hypot(s.tipLagX, s.tipLagZ);
@@ -433,8 +438,8 @@ export default class FerrofluidSim {
         const targetBodyR = Math.max(0.56, Math.min(0.98, rawR));
         const targetBodyH = Math.max(0.20, Math.min(0.46, targetBodyR * aspectH));
 
-        this.bodyR += (targetBodyR - this.bodyR) * Math.min(1.0, 34.0 * safeDt);
-        this.bodyH += (targetBodyH - this.bodyH) * Math.min(1.0, 34.0 * safeDt);
+        this.bodyR += (targetBodyR - this.bodyR) * (1.0 - Math.exp(-34.0 * safeDt));
+        this.bodyH += (targetBodyH - this.bodyH) * (1.0 - Math.exp(-34.0 * safeDt));
         this.poolR = this.bodyR + Math.max(0.05, 0.10 - Hnorm * 0.035);
         this.smoothK = 0.175 - Hnorm * 0.032;
 
@@ -445,8 +450,9 @@ export default class FerrofluidSim {
         // Subtle base center-of-mass follow
         const goalShiftX = weightSum > 0.01 ? (comX / weightSum) * 0.22 : 0;
         const goalShiftZ = weightSum > 0.01 ? (comZ / weightSum) * 0.22 : 0;
-        this.bodyShiftX += (goalShiftX - this.bodyShiftX) * Math.min(1.0, 6.0 * safeDt);
-        this.bodyShiftZ += (goalShiftZ - this.bodyShiftZ) * Math.min(1.0, 6.0 * safeDt);
+        const shiftAlpha = 1.0 - Math.exp(-6.0 * safeDt);
+        this.bodyShiftX += (goalShiftX - this.bodyShiftX) * shiftAlpha;
+        this.bodyShiftZ += (goalShiftZ - this.bodyShiftZ) * shiftAlpha;
 
         // 10. Compute final 3D base/tip geometry using TRUE magnetic dipole field lines!
         //     Dipole field vector for magnet at (poleX, -magnetDepth, poleZ):
